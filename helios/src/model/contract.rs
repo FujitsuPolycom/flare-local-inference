@@ -122,6 +122,91 @@ impl GraphOperation {
                 | Self::Mixed
         )
     }
+
+    pub(crate) const fn consumes_legacy_text(self) -> bool {
+        matches!(
+            self,
+            Self::Prefill
+                | Self::TerminalPrefill
+                | Self::ScoredPrefill
+                | Self::Decode
+                | Self::Speculative
+                | Self::Mixed
+        )
+    }
+
+    pub const fn allows_embedding_tables(self) -> bool {
+        self.consumes_legacy_text() || matches!(self, Self::DiffusionEncode)
+    }
+}
+
+/// Validate per-graph `embedding_tables` declarations (operation eligibility and cross-graph
+/// uniformity), and when `table_count` is known enforce bounds (`< table_count`), complete
+/// `0..table_count` catalog coverage, and at least one consuming graph operation.
+pub(crate) fn validate_embedding_tables<'a>(
+    graphs: impl IntoIterator<Item = (bool, bool, &'a [u32])>,
+    table_count: Option<usize>,
+) -> std::result::Result<(), &'static str> {
+    let mut expected: Option<std::collections::BTreeSet<u32>> = None;
+    let mut saw_graph = false;
+    let mut has_legacy_text = false;
+    for (allows, legacy_text, embedding_tables) in graphs {
+        saw_graph = true;
+        has_legacy_text |= legacy_text;
+        if embedding_tables.is_empty() {
+            continue;
+        }
+        if !allows {
+            return Err("embedding_tables belong only to embedding-consuming graph operations");
+        }
+        let tables: std::collections::BTreeSet<u32> = embedding_tables.iter().copied().collect();
+        if let Some(prev) = &expected {
+            if prev != &tables {
+                return Err("participating graphs must declare the same embedding_tables set");
+            }
+        } else {
+            expected = Some(tables);
+        }
+    }
+    if let Some(table_count) = table_count {
+        match expected.as_ref() {
+            Some(tables) => {
+                if tables.iter().any(|&table| table as usize >= table_count) {
+                    return Err("graph requires an absent embedding-table resource");
+                }
+                if tables.len() != table_count {
+                    return Err(
+                        "participating graph embedding_tables must cover the complete embedding-table catalog",
+                    );
+                }
+            }
+            None if table_count > 0 && saw_graph && !has_legacy_text => {
+                return Err("embedding-table catalog lacks consuming graph operations");
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Validate every graph's `embedding_tables` declaration in `contract` (operation eligibility,
+/// cross-graph uniformity, bounds `< table_count`, complete `0..table_count` catalog coverage,
+/// and presence of at least one consuming graph operation).
+pub fn validate_contract_embedding_tables(
+    contract: &PreparedContract,
+    table_count: usize,
+) -> Result<()> {
+    validate_embedding_tables(
+        contract.graphs.iter().map(|graph| {
+            (
+                graph.kind.allows_embedding_tables(),
+                graph.kind.consumes_legacy_text(),
+                graph.embedding_tables.as_slice(),
+            )
+        }),
+        Some(table_count),
+    )
+    .map_err(crate::Error::from)
 }
 
 impl OutputKind {
@@ -346,11 +431,9 @@ impl OutputKind {
     }
 }
 
-impl TryFrom<GraphKind> for GraphOperation {
-    type Error = crate::Error;
-
-    fn try_from(kind: GraphKind) -> Result<Self> {
-        Ok(match kind {
+impl GraphOperation {
+    pub(crate) const fn from_graph_kind(kind: GraphKind) -> Self {
+        match kind {
             GraphKind::Init => Self::Init,
             GraphKind::Restore => Self::Restore,
             GraphKind::Snapshot => Self::Snapshot,
@@ -370,7 +453,15 @@ impl TryFrom<GraphKind> for GraphOperation {
             GraphKind::PatchBegin => Self::PatchBegin,
             GraphKind::PatchAccumulate => Self::PatchAccumulate,
             GraphKind::PatchCommit => Self::PatchCommit,
-        })
+        }
+    }
+}
+
+impl TryFrom<GraphKind> for GraphOperation {
+    type Error = crate::Error;
+
+    fn try_from(kind: GraphKind) -> Result<Self> {
+        Ok(Self::from_graph_kind(kind))
     }
 }
 
@@ -1487,6 +1578,10 @@ impl PreparedContract {
                 return Err("startup tuning storage overlaps request inputs or state".into());
             }
         }
+        validate_contract_embedding_tables(
+            self,
+            manifest.engram.as_ref().map_or(0, crate::engram::Binding::table_count),
+        )?;
         let mut names = std::collections::HashSet::new();
         for graph in &self.graphs {
             if !names.insert(&graph.graph) {
@@ -2328,7 +2423,7 @@ mod tests {
             }, buffer],
             async_transfer_channels: 0,
             queued_upload_module: None,
-            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![], audio_output_graphs: vec![], stream_priority: Default::default(),
+            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![], audio_output_graphs: vec![], stream_priority: Default::default(), engram_graphs: None,
         };
         view.validate(&manifest).unwrap();
         let mut missing = view.clone();
@@ -2755,59 +2850,10 @@ mod tests {
         assert!(xtml_reason_without_tool.validate().is_err());
     }
 
-    #[test]
-    fn iteration_bounds_output_ports_and_diffusion_catalog_validation() {
-        use crate::execution::{
-            BufferDescriptor, Dtype, GraphDescriptor, InputBinding, OutputReadback, SamplingMode,
-        };
-        use crate::model::{
-            CoreCapabilities, Modality, ModelConfig, SamplingParameters, SamplingRanges,
-        };
-        use crate::scheduler::SchedulerLimits;
-
-        let valid_bounds = IterationBounds {
-            default_steps: 28,
-            min_steps: 4,
-            max_steps: 50,
-        };
-        valid_bounds.validate().unwrap();
-
-        for bad in [
-            IterationBounds { min_steps: 0, ..valid_bounds },
-            IterationBounds { default_steps: 2, ..valid_bounds },
-            IterationBounds { default_steps: 51, ..valid_bounds },
-        ] {
-            assert!(bad.validate().is_err());
-        }
-
-        // Canonical OutputKind layout validation across all five variants.
-        OutputKind::ImageRgbU8
-            .validate_buffer_layout(1, Dtype::Uint8, &[1, 64, 128, 3], 64 * 128 * 3, 0)
-            .unwrap();
-        OutputKind::ImageRgbaU8
-            .validate_buffer_layout(1, Dtype::Uint8, &[1, 64, 128, 4], 64 * 128 * 4, 0)
-            .unwrap();
-        OutputKind::ImagePreviewRgbU8
-            .validate_buffer_layout(2, Dtype::Uint8, &[2, 32, 64, 3], 2 * 32 * 64 * 3, 0)
-            .unwrap();
-        OutputKind::VideoRgbU8
-            .validate_buffer_layout(1, Dtype::Uint8, &[1, 8, 64, 64, 3], 8 * 64 * 64 * 3, 24)
-            .unwrap();
-        OutputKind::AudioPcmF32
-            .validate_buffer_layout(1, Dtype::Float32, &[1, 2, 16000], 2 * 16000 * 4, 48000)
-            .unwrap();
-        assert!(OutputKind::ImageRgbU8
-            .validate_buffer_layout(1, Dtype::Uint8, &[1, 64, 128, 3], 64 * 128 * 3, 24)
-            .is_err());
-        assert!(OutputKind::VideoRgbU8
-            .validate_buffer_layout(1, Dtype::Uint8, &[1, 8, 64, 64, 3], 8 * 64 * 64 * 3, 0)
-            .is_err());
-        assert!(OutputKind::AudioPcmF32
-            .validate_buffer_layout(1, Dtype::Uint8, &[1, 2, 16000], 2 * 16000, 48000)
-            .is_err());
-
-        // Build a complete zero-KV diffusion contract and manifest with two aspect ratios
-        // sharing patch_tokens = 2048 and a CoreParameter bound only by DiffusionDenoise.
+    fn diffusion_manifest_and_contract(
+        bounds: IterationBounds,
+    ) -> (ExecutionManifest, PreparedContract) {
+        use crate::execution::{GraphDescriptor, InputBinding, OutputReadback, SamplingMode};
         let rgb_bytes = 1024 * 512 * 3;
         let buffers = vec![
             BufferDescriptor { name: "frame_index".into(), address: 0x1000, nbytes: 4, dtype: Dtype::Int32, shape: vec![1], strides: vec![1] },
@@ -2878,7 +2924,7 @@ mod tests {
                     input_bindings: base_bindings, tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(), tuning_graphs: vec![], persistent_workers: vec![],
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(), engram_graphs: None, tuning_graphs: vec![], persistent_workers: vec![],
         };
 
         let contract = PreparedContract {
@@ -2938,9 +2984,65 @@ mod tests {
                 default_value: 4.0,
                 range: Some(CoreParameterRange { min: 1.0, max: 12.0 }),
             }],
-            iteration_bounds: Some(valid_bounds),
+            iteration_bounds: Some(bounds),
             audio_input: Default::default(),
         };
+        (manifest, contract)
+    }
+
+    #[test]
+    fn iteration_bounds_output_ports_and_diffusion_catalog_validation() {
+        use crate::execution::Dtype;
+        use crate::model::{
+            CoreCapabilities, Modality, ModelConfig, SamplingParameters, SamplingRanges,
+        };
+        use crate::scheduler::SchedulerLimits;
+
+        let valid_bounds = IterationBounds {
+            default_steps: 28,
+            min_steps: 4,
+            max_steps: 50,
+        };
+        valid_bounds.validate().unwrap();
+
+        for bad in [
+            IterationBounds { min_steps: 0, ..valid_bounds },
+            IterationBounds { default_steps: 2, ..valid_bounds },
+            IterationBounds { default_steps: 51, ..valid_bounds },
+        ] {
+            assert!(bad.validate().is_err());
+        }
+
+        // Canonical OutputKind layout validation across all five variants.
+        OutputKind::ImageRgbU8
+            .validate_buffer_layout(1, Dtype::Uint8, &[1, 64, 128, 3], 64 * 128 * 3, 0)
+            .unwrap();
+        OutputKind::ImageRgbaU8
+            .validate_buffer_layout(1, Dtype::Uint8, &[1, 64, 128, 4], 64 * 128 * 4, 0)
+            .unwrap();
+        OutputKind::ImagePreviewRgbU8
+            .validate_buffer_layout(2, Dtype::Uint8, &[2, 32, 64, 3], 2 * 32 * 64 * 3, 0)
+            .unwrap();
+        OutputKind::VideoRgbU8
+            .validate_buffer_layout(1, Dtype::Uint8, &[1, 8, 64, 64, 3], 8 * 64 * 64 * 3, 24)
+            .unwrap();
+        OutputKind::AudioPcmF32
+            .validate_buffer_layout(1, Dtype::Float32, &[1, 2, 16000], 2 * 16000 * 4, 48000)
+            .unwrap();
+        assert!(OutputKind::ImageRgbU8
+            .validate_buffer_layout(1, Dtype::Uint8, &[1, 64, 128, 3], 64 * 128 * 3, 24)
+            .is_err());
+        assert!(OutputKind::VideoRgbU8
+            .validate_buffer_layout(1, Dtype::Uint8, &[1, 8, 64, 64, 3], 8 * 64 * 64 * 3, 0)
+            .is_err());
+        assert!(OutputKind::AudioPcmF32
+            .validate_buffer_layout(1, Dtype::Uint8, &[1, 2, 16000], 2 * 16000, 48000)
+            .is_err());
+
+        // Build a complete zero-KV diffusion contract and manifest with two aspect ratios
+        // sharing patch_tokens = 2048 and a CoreParameter bound only by DiffusionDenoise.
+        let rgb_bytes = 1024 * 512 * 3;
+        let (manifest, contract) = diffusion_manifest_and_contract(valid_bounds);
         contract.validate(&manifest).unwrap();
 
         let caps = CoreCapabilities::from_contract(&contract, &manifest).unwrap();
@@ -4308,5 +4410,160 @@ mod tests {
         omni_asr.frontend.assistant_marker = "<|assistant|>".into();
         let omni_caps = crate::model::CoreCapabilities::from_contract(&omni_asr, &manifest).unwrap();
         assert!(!omni_caps.is_dedicated_audio_transcription());
+    }
+
+    #[test]
+    fn diffusion_contract_permits_embedding_tables_only_on_diffusion_encode() {
+        let assert_rejected_with = |contract: &PreparedContract,
+                                    manifest: &ExecutionManifest,
+                                    needle: &str,
+                                    label: &str| {
+            let err = contract
+                .validate(manifest)
+                .expect_err(&format!("{label} must fail validation"))
+                .to_string();
+            assert!(
+                err.contains(needle),
+                "{label} returned unexpected error: {err}"
+            );
+        };
+        let assert_rejected =
+            |contract: &PreparedContract, manifest: &ExecutionManifest, label: &str| {
+                assert_rejected_with(contract, manifest, "embedding_tables", label);
+            };
+        let with_binding = |base: &ExecutionManifest, table_count: usize| {
+            let mut manifest = base.clone();
+            manifest.engram = Some(crate::engram::Shared::binding_fixture(table_count));
+            manifest
+        };
+
+        let (manifest, base_contract) = diffusion_manifest_and_contract(IterationBounds {
+            default_steps: 4,
+            min_steps: 1,
+            max_steps: 16,
+        });
+
+        let mut with_encode = base_contract.clone();
+        with_encode.graphs[0].embedding_tables = vec![0];
+
+        // Unbound manifest (engram: None) permits empty embedding_tables and rejects non-empty
+        // declarations; bound engram tables enforce bounds, complete catalog coverage, and at
+        // least one consuming graph (DiffusionOnly with empty embedding_tables must fail closed).
+        let manifest_1 = with_binding(&manifest, 1);
+        let manifest_2 = with_binding(&manifest, 2);
+        base_contract.validate(&manifest).unwrap();
+        assert_rejected_with(
+            &base_contract,
+            &manifest_2,
+            "lacks consuming graph operations",
+            "DiffusionOnly 2-table binding with empty embedding_tables",
+        );
+        with_encode.validate(&manifest_1).unwrap();
+        assert_rejected_with(
+            &with_encode,
+            &manifest,
+            "absent embedding-table resource",
+            "unbound manifest with [0]",
+        );
+        assert_rejected_with(
+            &with_encode,
+            &manifest_2,
+            "complete embedding-table catalog",
+            "2-table binding with partial [0]",
+        );
+        let mut dup_partial = base_contract.clone();
+        dup_partial.graphs[0].embedding_tables = vec![0, 0];
+        assert_rejected_with(
+            &dup_partial,
+            &manifest_2,
+            "complete embedding-table catalog",
+            "2-table binding with duplicate partial [0, 0]",
+        );
+        let mut oob = base_contract.clone();
+        oob.graphs[0].embedding_tables = vec![1];
+        assert_rejected_with(
+            &oob,
+            &manifest_1,
+            "absent embedding-table resource",
+            "1-table binding with out-of-range [1]",
+        );
+        let mut complete_reordered = base_contract.clone();
+        complete_reordered.graphs[0].embedding_tables = vec![1, 0];
+        complete_reordered.validate(&manifest_2).unwrap();
+
+        for rejected in [GraphOperation::DiffusionDenoise, GraphOperation::DiffusionDecode] {
+            let mut bad = base_contract.clone();
+            bad.graphs
+                .iter_mut()
+                .find(|g| g.kind == rejected)
+                .expect("fixture must contain diffusion graph")
+                .embedding_tables = vec![0];
+            assert_rejected(&bad, &manifest, &format!("{rejected:?}"));
+        }
+
+        // Legacy text contracts leaving embedding_tables empty still pass with bound engram tables.
+        let text_config = crate::model::tests::config();
+        let text_manifest = crate::model::testing::manifest(&text_config);
+        text_config
+            .contract
+            .validate(&with_binding(&text_manifest, 2))
+            .unwrap();
+        // Non-consuming text-lifecycle operations must also reject non-empty embedding_tables.
+        for rejected in [
+            GraphOperation::Init,
+            GraphOperation::Restore,
+            GraphOperation::Snapshot,
+            GraphOperation::Resume,
+        ] {
+            let mut bad = text_config.contract.clone();
+            bad.graphs
+                .iter_mut()
+                .find(|g| g.kind == rejected)
+                .unwrap_or_else(|| panic!("text fixture must contain {rejected:?}"))
+                .embedding_tables = vec![0];
+            assert_rejected(&bad, &text_manifest, &format!("{rejected:?}"));
+        }
+
+        // Participating graphs must share the same deduplicated embedding_tables set.
+        let mut shared_set = text_config.contract.clone();
+        let mut assigned = 0usize;
+        for graph in &mut shared_set.graphs {
+            if graph.kind.allows_embedding_tables() {
+                graph.embedding_tables = if assigned % 2 == 0 { vec![0, 1] } else { vec![1, 0] };
+                assigned += 1;
+            }
+        }
+        assert!(assigned >= 2, "text fixture must have at least two consuming graphs");
+        shared_set.validate(&with_binding(&text_manifest, 2)).unwrap();
+
+        let mut heterogeneous = shared_set.clone();
+        heterogeneous
+            .graphs
+            .iter_mut()
+            .find(|g| g.kind.allows_embedding_tables())
+            .unwrap()
+            .embedding_tables = vec![0];
+        assert_rejected(&heterogeneous, &text_manifest, "heterogeneous subset");
+
+        // Vision, AudioEncode, and pruned non-consuming contract graphs (absent from
+        // manifest.graphs) must fail validation with an embedding_tables error.
+        for (name, kind) in [
+            ("vision_pruned", GraphOperation::Vision),
+            ("audio_encode_pruned", GraphOperation::AudioEncode),
+            ("denoise_pruned", GraphOperation::DiffusionDenoise),
+        ] {
+            let mut bad = base_contract.clone();
+            bad.graphs.push(crate::model::testing::graph_contract(name, kind, vec![0]));
+            assert_rejected(&bad, &manifest, &format!("{kind:?}"));
+        }
+
+        // Stateless Encode-only contract must also reject non-empty embedding_tables.
+        let mut encode_contract = base_contract;
+        encode_contract.iteration_bounds = None;
+        encode_contract.graphs = vec![GraphContract {
+            state_rows_per_request: 0,
+            ..crate::model::testing::graph_contract("encode_pruned", GraphOperation::Encode, vec![0])
+        }];
+        assert_rejected(&encode_contract, &manifest, "Encode");
     }
 }

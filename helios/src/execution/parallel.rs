@@ -1579,7 +1579,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             let payload = identity(frame.fence, frame.graph);
             frame.progress.promote(self.watchdog_state.graph_now(), &self.watchdog_state);
             frame.progress.deadline.arm(
-                self.local.manifest().graphs[frame.graph].kind,
+                self.local.manifest().graph_consumes_engram(frame.graph),
                 &self.watchdog_state,
             );
             protocol::commit_and_launch(
@@ -2633,7 +2633,9 @@ struct PeerFrame {
 impl PeerFrame {
     fn new(fence: Fence, graph: usize, manifest: &ExecutionManifest, watchdog: &WatchdogState) -> Self {
         let mut progress = FrameProgress::new(watchdog.graph_now());
-        progress.deadline.arm(manifest.graphs[graph].kind, watchdog);
+        progress
+            .deadline
+            .arm(manifest.graph_consumes_engram(graph), watchdog);
         Self { fence, graph, progress, coordinator_sequence: 0 }
     }
 }

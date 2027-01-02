@@ -129,7 +129,7 @@ fn completion_wire_decodes_every_configured_lane() {
 use crate::cache::Fence;
 use crate::{Error, ExecutionError};
 
-pub(super) fn manifest() -> ExecutionManifest {
+pub(crate) fn manifest() -> ExecutionManifest {
     let buffers = vec![
         BufferDescriptor {
             name: "frame_index".into(),
@@ -209,8 +209,39 @@ pub(super) fn manifest() -> ExecutionManifest {
         graphs: vec![graph],
         async_transfer_channels: 0,
         queued_upload_module: None,
-        peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(),
+        peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(), engram_graphs: None,
     }
+}
+
+pub(super) fn omni_manifest() -> ExecutionManifest {
+    let mut value = manifest();
+    value.buffers.push(BufferDescriptor {
+        name: "rgb_out".into(),
+        address: 0x50_0000,
+        nbytes: 16 * 16 * 3,
+        dtype: Dtype::Uint8,
+        shape: vec![1, 16, 16, 3],
+        strides: vec![16 * 16 * 3, 16 * 3, 3, 1],
+    });
+    let mut encode = value.graphs[0].clone();
+    encode.name = "diffusion_encode".into();
+    encode.kind = GraphKind::DiffusionEncode;
+    encode.handle = value.graphs[0].handle + 1;
+    let mut denoise = encode.clone();
+    denoise.name = "diffusion_denoise".into();
+    denoise.kind = GraphKind::DiffusionDenoise;
+    denoise.handle = value.graphs[0].handle + 2;
+    let mut decode = encode.clone();
+    decode.name = "diffusion_decode".into();
+    decode.kind = GraphKind::DiffusionDecode;
+    decode.batch_capacity = 1;
+    decode.handle = value.graphs[0].handle + 3;
+    decode.output_bindings.push(OutputReadback {
+        buffer_name: "rgb_out".into(),
+        rank_zero_only: true,
+    });
+    value.graphs.extend([encode, denoise, decode]);
+    value
 }
 
 #[test]
@@ -469,11 +500,103 @@ fn speculative_requires_vector_storage_and_explicit_target_geometry() {
 #[test]
 fn speculative_operation_consumes_embeddings_and_rejects_removed_graph_names() {
     assert_eq!(GraphKind::try_from("speculative").unwrap(), GraphKind::Speculative);
-    assert!(crate::engram::consumes(GraphKind::Speculative));
+    assert!(crate::engram::consumes_legacy_text(GraphKind::Speculative));
+    assert!(crate::engram::allows_embedding_tables(GraphKind::Speculative));
     assert!(crate::model::contract::GraphOperation::try_from(GraphKind::Speculative).is_ok());
     for name in ["proposal", "verification", "packed_speculative"] {
         assert!(GraphKind::try_from(name).is_err());
     }
+}
+
+#[test]
+fn diffusion_encode_allows_embedding_tables_explicitly_without_legacy_omni_opt_in() {
+    assert!(crate::engram::allows_embedding_tables(GraphKind::DiffusionEncode));
+    assert!(
+        !crate::engram::consumes_legacy_text(GraphKind::DiffusionEncode),
+        "DiffusionEncode must never opt in via legacy fallback on text-Engram Omni cores"
+    );
+    for kind in [
+        GraphKind::DiffusionDenoise,
+        GraphKind::DiffusionDecode,
+        GraphKind::Vision,
+        GraphKind::AudioEncode,
+        GraphKind::Encode,
+        GraphKind::Init,
+        GraphKind::Restore,
+        GraphKind::Snapshot,
+        GraphKind::Resume,
+    ] {
+        assert!(
+            !crate::engram::allows_embedding_tables(kind),
+            "{kind:?} must not allow embedding tables"
+        );
+    }
+
+    // Per-graph engram_graphs validation and Omni legacy vs explicit participation.
+    let mut omni = omni_manifest();
+    omni.graphs[1].token_capacity = 64;
+    omni.validate().unwrap();
+
+    // Legacy fallback (engram_graphs = None): Prefill participates, DiffusionEncode does not.
+    assert!(omni.graph_consumes_engram(0));
+    assert!(!omni.graph_consumes_engram(1));
+    assert!(!omni.graph_consumes_engram(2));
+
+    // bind_engram_graphs transitions cleanly across legacy, Omni selective, and pruned-consumer contracts.
+    let mut contract = crate::model::testing::metadata();
+    contract.graphs = vec![
+        crate::model::testing::graph_contract("decode4", crate::model::contract::GraphOperation::Decode, vec![]),
+        crate::model::testing::graph_contract(
+            "diffusion_encode",
+            crate::model::contract::GraphOperation::DiffusionEncode,
+            vec![],
+        ),
+        crate::model::testing::graph_contract(
+            "diffusion_denoise",
+            crate::model::contract::GraphOperation::DiffusionDenoise,
+            vec![],
+        ),
+    ];
+    omni.bind_engram_graphs(&contract);
+    assert_eq!(omni.engram_graphs, None);
+    assert!(omni.graph_consumes_engram(0));
+    assert!(!omni.graph_consumes_engram(1));
+
+    // Explicit DiffusionEncode-only Omni participation: only DiffusionEncode participates.
+    contract.graphs[1].embedding_tables = vec![0];
+    omni.bind_engram_graphs(&contract);
+    assert_eq!(omni.engram_graphs, Some(vec![1]));
+    omni.validate().unwrap();
+    assert!(!omni.graph_consumes_engram(0));
+    assert!(omni.graph_consumes_engram(1));
+    assert!(!omni.graph_consumes_engram(2));
+
+    // Pruned consumer (graph present in contract with embedding_tables but absent from manifest.graphs):
+    // bind_engram_graphs yields Some(vec![]) rather than falling back to legacy None.
+    contract.graphs[1].embedding_tables.clear();
+    contract.graphs.push(crate::model::testing::graph_contract(
+        "pruned_encode",
+        crate::model::contract::GraphOperation::DiffusionEncode,
+        vec![0],
+    ));
+    omni.bind_engram_graphs(&contract);
+    assert_eq!(omni.engram_graphs, Some(vec![]));
+    omni.validate().unwrap();
+    assert!(!omni.graph_consumes_engram(0));
+    assert!(!omni.graph_consumes_engram(1));
+
+    // Invalid engram_graphs indices, duplicates, and non-consuming kinds fail manifest validation.
+    let mut oob = omni.clone();
+    oob.engram_graphs = Some(vec![99]);
+    assert!(oob.validate().is_err());
+
+    let mut dup = omni.clone();
+    dup.engram_graphs = Some(vec![1, 1]);
+    assert!(dup.validate().is_err());
+
+    let mut non_consumer = omni.clone();
+    non_consumer.engram_graphs = Some(vec![2]);
+    assert!(non_consumer.validate().is_err());
 }
 
 #[test]

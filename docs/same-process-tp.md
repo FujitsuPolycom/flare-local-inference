@@ -81,7 +81,8 @@ retire only when all ranks agree on epochs, consumed tokens, and status. Each ra
 its graph deadline at `Commit`, before local submission. A queued frame gets a fresh
 window when it reaches the head of the queue. Rank zero includes readiness and queue time
 in `timing.wall_ns`. Only successful demand reads from Engram disk tables renew the
-120-second stall limit for an Engram-consuming graph (`engram::consumes`). Advisory cache
+120-second stall limit for an Engram-consuming graph
+(`ExecutionManifest::graph_consumes_engram`). Advisory cache
 warming does not count. The completion deadline cannot extend beyond 600 seconds from
 head activation. Other graphs keep a fixed 120-second limit. Every thread observes the
 shared and partitioned readers across local ranks. Frame, graph, and collective owners

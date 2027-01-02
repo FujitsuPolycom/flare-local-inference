@@ -939,3 +939,239 @@ def test_video_nv12_and_video_frames_contract_round_trip():
     assert msg.graphs[1].outputs[0].rate_hz == 24
     assert msg.graphs[1].outputs[1].kind == pb.AUDIO_PCM_F32
     assert msg.graphs[1].outputs[1].rate_hz == 24000
+
+
+def test_graph_contracts_binds_embedding_tables_only_on_diffusion_encode():
+    signatures = {
+        "diffusion_encode_512": GraphSignature(
+            "diffusion_encode",
+            1,
+            512,
+            ("token_ids", "query_lengths", "live_rows"),
+        ),
+        "diffusion_denoise_b1": GraphSignature(
+            "diffusion_denoise",
+            1,
+            1024,
+            ("diffusion_step_index", "diffusion_step_count", "live_rows"),
+        ),
+        "diffusion_decode_b1": GraphSignature(
+            "diffusion_decode",
+            1,
+            1024,
+            ("live_rows",),
+            output_bindings=(OutputReadback("rgb_out"),),
+        ),
+        "vision_b1": GraphSignature("vision", 1, 256, ()),
+        "audio_encode_b1": GraphSignature("audio_encode", 1, 1, ()),
+        "encode_b1": GraphSignature(
+            "encode",
+            1,
+            128,
+            ("token_ids", "query_lengths", "live_rows"),
+            output_bindings=(OutputReadback("emb_out"),),
+        ),
+    }
+    inputs = {
+        "diffusion_encode": c.diffusion_inputs("diffusion_encode"),
+        "diffusion_denoise": c.diffusion_inputs("diffusion_denoise"),
+        "diffusion_decode": c.diffusion_inputs("diffusion_decode"),
+        "vision": {},
+        "audio_encode": {},
+        "encode": c.encode_inputs(),
+    }
+    contracts = {
+        entry["graph"]: entry
+        for entry in c.graph_contracts(
+            signatures,
+            inputs,
+            continuation=c.state_view("state_pool", 64),
+            embedding_tables=(0,),
+            outputs={
+                "diffusion_decode_b1": [
+                    c.output_binding("rgb_out", pb.IMAGE_RGB_U8, default_variant=True)
+                ],
+                "encode_b1": [c.output_binding("emb_out", pb.EMBEDDING_F32)],
+            },
+        )
+    }
+
+    assert contracts["diffusion_encode_512"]["kind"] == pb.DIFFUSION_ENCODE
+    assert contracts["diffusion_encode_512"]["embedding_tables"] == [0]
+    for non_consumer in (
+        "diffusion_denoise_b1",
+        "diffusion_decode_b1",
+        "vision_b1",
+        "audio_encode_b1",
+        "encode_b1",
+    ):
+        assert contracts[non_consumer]["embedding_tables"] == [], (
+            f"{non_consumer} must not bind embedding_tables"
+        )
+
+    msg = json_format.ParseDict(contracts["diffusion_encode_512"], pb.GraphContract())
+    restored = pb.GraphContract()
+    restored.ParseFromString(msg.SerializeToString())
+    assert restored.kind == pb.DIFFUSION_ENCODE
+    assert list(restored.embedding_tables) == [0]
+
+
+def test_graph_contracts_supports_per_modality_and_per_graph_embedding_tables_for_omni():
+    signatures = {
+        "prefill_1": GraphSignature("prefill", 1, 128, ()),
+        "decode_1": GraphSignature("decode", 1, 1, ()),
+        "diffusion_encode_512": GraphSignature(
+            "diffusion_encode",
+            1,
+            512,
+            ("token_ids", "query_lengths", "live_rows"),
+        ),
+        "diffusion_denoise_b1": GraphSignature(
+            "diffusion_denoise",
+            1,
+            1024,
+            ("diffusion_step_index", "diffusion_step_count", "live_rows"),
+        ),
+    }
+    inputs = {
+        "prefill": {},
+        "decode": {},
+        "diffusion_encode": c.diffusion_inputs("diffusion_encode"),
+        "diffusion_denoise": c.diffusion_inputs("diffusion_denoise"),
+    }
+    def build(tables):
+        return {
+            entry["graph"]: entry["embedding_tables"]
+            for entry in c.graph_contracts(
+                signatures,
+                inputs,
+                continuation=c.state_view("state_pool", 64),
+                embedding_tables=tables,
+            )
+        }
+
+    # Empty flat sequence works on Omni catalogs.
+    assert build(()) == {
+        "prefill_1": [],
+        "decode_1": [],
+        "diffusion_encode_512": [],
+        "diffusion_denoise_b1": [],
+    }
+
+    # Non-empty flat sequence fails closed on Omni catalogs to avoid cross-modality stamping.
+    with pytest.raises(ValueError, match="per-graph or per-kind mapping"):
+        build((0,))
+
+    # Text-only Omni mapping leaves diffusion_encode empty.
+    assert build({"prefill": (0,), "decode": (0,)}) == {
+        "prefill_1": [0],
+        "decode_1": [0],
+        "diffusion_encode_512": [],
+        "diffusion_denoise_b1": [],
+    }
+
+    # DiffusionEncode-only Omni mapping leaves text graphs empty.
+    assert build({"diffusion_encode": (0,)}) == {
+        "prefill_1": [],
+        "decode_1": [],
+        "diffusion_encode_512": [0],
+        "diffusion_denoise_b1": [],
+    }
+
+    # Identical shared-catalog selection across modalities and selective graph participation work.
+    assert build({"prefill_1": (0, 1), "diffusion_encode_512": (1, 0)}) == {
+        "prefill_1": [0, 1],
+        "decode_1": [],
+        "diffusion_encode_512": [1, 0],
+        "diffusion_denoise_b1": [],
+    }
+    assert build({"prefill": (0, 1), "decode": (0, 1), "prefill_1": ()}) == {
+        "prefill_1": [],
+        "decode_1": [0, 1],
+        "diffusion_encode_512": [],
+        "diffusion_denoise_b1": [],
+    }
+
+    # Heterogeneous per-graph or per-kind subsets fail closed.
+    with pytest.raises(ValueError, match="same embedding_tables set"):
+        build({"prefill_1": (0,), "diffusion_encode_512": (1,)})
+    with pytest.raises(ValueError, match="same embedding_tables set"):
+        build({"prefill": (0, 1), "diffusion_encode": (0,)})
+
+    # Non-consuming graph names or kinds fail closed.
+    with pytest.raises(ValueError, match="embedding-consuming"):
+        build({"diffusion_denoise_b1": (0,)})
+    with pytest.raises(ValueError, match="embedding-consuming"):
+        build({"diffusion_denoise": (0,)})
+
+
+def test_graph_contracts_rejects_unmatched_non_empty_embedding_tables():
+    text_signatures = {
+        "prefill_1": GraphSignature("prefill", 1, 128, ()),
+        "decode_1": GraphSignature("decode", 1, 1, ()),
+    }
+    text_inputs = {"prefill": {}, "decode": {}}
+    continuation = c.state_view("state_pool", 64)
+
+    # Shared-helper mapping with an extra unused kind passes when at least one graph matches.
+    shared = {
+        entry["graph"]: entry["embedding_tables"]
+        for entry in c.graph_contracts(
+            text_signatures,
+            text_inputs,
+            continuation=continuation,
+            embedding_tables={"prefill": (0,), "decode": (0,), "mixed": (0,)},
+        )
+    }
+    assert shared == {"prefill_1": [0], "decode_1": [0]}
+
+    # Non-empty mapping targeting only a kind absent from signatures fails closed.
+    with pytest.raises(ValueError, match="matched no consuming graph"):
+        c.graph_contracts(
+            text_signatures,
+            text_inputs,
+            continuation=continuation,
+            embedding_tables={"diffusion_encode": (0,)},
+        )
+
+    # Non-empty mapping whose per-graph override zeroes out the only matching graph fails closed.
+    with pytest.raises(ValueError, match="matched no consuming graph"):
+        c.graph_contracts(
+            {"prefill_1": GraphSignature("prefill", 1, 128, ())},
+            {"prefill": {}},
+            continuation=continuation,
+            embedding_tables={"prefill": (0,), "prefill_1": ()},
+        )
+
+    # Non-empty flat sequence on a catalog with zero embedding-consuming graphs fails closed.
+    non_consuming_signatures = {
+        "diffusion_denoise_b1": GraphSignature(
+            "diffusion_denoise",
+            1,
+            1024,
+            ("diffusion_step_index", "diffusion_step_count", "live_rows"),
+        ),
+        "diffusion_decode_b1": GraphSignature(
+            "diffusion_decode",
+            1,
+            1024,
+            ("live_rows",),
+            output_bindings=(OutputReadback("rgb_out"),),
+        ),
+    }
+    non_consuming_inputs = {
+        "diffusion_denoise": c.diffusion_inputs("diffusion_denoise"),
+        "diffusion_decode": c.diffusion_inputs("diffusion_decode"),
+    }
+    with pytest.raises(ValueError, match="matched no consuming graph"):
+        c.graph_contracts(
+            non_consuming_signatures,
+            non_consuming_inputs,
+            continuation=continuation,
+            embedding_tables=(0,),
+            outputs={
+                "diffusion_decode_b1": [
+                    c.output_binding("rgb_out", pb.IMAGE_RGB_U8, default_variant=True)
+                ]
+            },
+        )

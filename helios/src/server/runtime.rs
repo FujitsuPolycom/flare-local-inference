@@ -2017,7 +2017,7 @@ pub struct ModelRuntime {
 /// rank, so deduplicating by pointer identity avoids double-counting while rank-partitioned
 /// tables contribute every local rank's independent store. Multi-process peers own separate
 /// stores in their own processes, so `RankPeers::Processes` reports only the local rank.
-fn collect_engram_stats(
+pub(super) fn collect_engram_stats(
     manifest: &ExecutionManifest,
     peers: Option<&crate::execution::RankPeers>,
 ) -> Vec<Arc<crate::engram::Stats>> {
@@ -2443,6 +2443,7 @@ impl ModelRuntime {
         #[cfg(not(all(feature = "runtime-core", target_os = "linux")))]
         let _ = (log_to_stderr, graph_cost_cache);
         crate::model::catalog::validate(&config, &manifest)?;
+        super::validate_bound_engram_graphs(&config.contract, &manifest)?;
         super::observation::initialize_clock();
         if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
             return Err("invalid native request/event queue capacity".into());
@@ -13226,7 +13227,7 @@ mod tests {
             graphs: Vec::new(),
             async_transfer_channels: 0,
             queued_upload_module: None,
-            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(),
+            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(), engram_graphs: None,
             tuning_graphs: Vec::new(),
             persistent_workers: Vec::new(),
         };

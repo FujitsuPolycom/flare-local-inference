@@ -385,8 +385,11 @@ pub(super) fn describe_index(
         .contract
         .as_ref()
         .ok_or_else(|| invalid("model core lacks a typed serving contract"))?;
+    let table_count = index.engram.as_ref().map_or(0, |engram| engram.tables.len());
     let mode = match contract.model_contract.as_ref() {
-        Some(model) => crate::core::schema::validate_contract_mode(model)?,
+        Some(model) => {
+            crate::core::schema::validate_contract_mode_with_tables(model, Some(table_count))?
+        }
         None => crate::core::schema::ContractMode::Text,
     };
     let is_adapter = mode == crate::core::schema::ContractMode::Adapter || index.adapter.is_some();
@@ -486,8 +489,14 @@ pub(super) fn describe_payload(
         .contract
         .as_ref()
         .ok_or_else(|| invalid("model core lacks a typed serving contract"))?;
+    let table_count = deployment
+        .engram
+        .as_ref()
+        .map_or(0, |engram| engram.tables.len());
     let mode = match contract.model_contract.as_ref() {
-        Some(model) => crate::core::schema::validate_contract_mode(model)?,
+        Some(model) => {
+            crate::core::schema::validate_contract_mode_with_tables(model, Some(table_count))?
+        }
         None => crate::core::schema::ContractMode::Text,
     };
     let is_adapter = mode == crate::core::schema::ContractMode::Adapter || core.adapter.is_some();
@@ -2275,5 +2284,156 @@ mod tests {
             ext_repos[0]["commit_sha"],
             "0123456789abcdef0123456789abcdef01234567"
         );
+    }
+
+    #[test]
+    fn describe_validates_embedding_tables_against_table_count() {
+        let contract = |tables: Vec<u32>| {
+            Some(wire::ServingContract {
+                model_contract: Some(wire::ModelContract {
+                    graphs: vec![wire::GraphContract {
+                        graph: "diffusion_encode".into(),
+                        kind: wire::GraphOperation::DiffusionEncode as i32,
+                        embedding_tables: tables,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let payload_core = pwire::CoreBody {
+            format_version: 1,
+            frontend: Some(wire::FrontendSettings::default()),
+            ..Default::default()
+        };
+        let rank_body = pwire::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp1".into(),
+            ..Default::default()
+        };
+        let core = Core {
+            resources: Default::default(),
+            architecture: [12, 0],
+            allocations: vec![],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: None,
+            context: crate::runtime_core::format::Context::default(),
+            events: vec![],
+            external_extents: vec![],
+            strided_initializers: vec![],
+        };
+        let locations = pwire::LocationSet::default();
+        let make_deployment = |tables: Vec<u32>, engram_count: usize| pwire::DeploymentBody {
+            deployment_id: "sm120-tp1".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 1,
+            contract: contract(tables),
+            engram: (engram_count > 0).then(|| pwire::Engram {
+                tables: (0..engram_count)
+                    .map(|_| pwire::EngramTable::default())
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let absent_err = describe_payload(
+            &payload_core,
+            &make_deployment(vec![0], 0),
+            std::slice::from_ref(&rank_body),
+            std::slice::from_ref(&core),
+            &locations,
+            InspectionOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            absent_err.contains("absent embedding-table resource"),
+            "{absent_err}"
+        );
+
+        let partial_err = describe_payload(
+            &payload_core,
+            &make_deployment(vec![0], 2),
+            std::slice::from_ref(&rank_body),
+            std::slice::from_ref(&core),
+            &locations,
+            InspectionOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            partial_err.contains("complete embedding-table catalog"),
+            "{partial_err}"
+        );
+
+        let zero_consumer_err = describe_payload(
+            &payload_core,
+            &make_deployment(vec![], 1),
+            std::slice::from_ref(&rank_body),
+            std::slice::from_ref(&core),
+            &locations,
+            InspectionOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            zero_consumer_err.contains("lacks consuming graph operations"),
+            "{zero_consumer_err}"
+        );
+
+        describe_payload(
+            &payload_core,
+            &make_deployment(vec![0, 1], 2),
+            std::slice::from_ref(&rank_body),
+            std::slice::from_ref(&core),
+            &locations,
+            InspectionOptions::default(),
+        )
+        .expect("complete embedding-table catalog on DIFFUSION_ENCODE must describe cleanly");
+
+        let make_index = |tables: Vec<u32>, engram_count: usize| wire::ModelIndex {
+            contract: contract(tables),
+            frontend: Some(wire::FrontendSettings::default()),
+            engram: (engram_count > 0).then(|| wire::Engram {
+                tables: (0..engram_count)
+                    .map(|_| wire::EngramTable::default())
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let index_absent_err = describe_index(&make_index(vec![0], 0), InspectionOptions::default(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            index_absent_err.contains("absent embedding-table resource"),
+            "{index_absent_err}"
+        );
+
+        let index_partial_err =
+            describe_index(&make_index(vec![0], 2), InspectionOptions::default(), None)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            index_partial_err.contains("complete embedding-table catalog"),
+            "{index_partial_err}"
+        );
+
+        let index_zero_consumer_err =
+            describe_index(&make_index(vec![], 1), InspectionOptions::default(), None)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            index_zero_consumer_err.contains("lacks consuming graph operations"),
+            "{index_zero_consumer_err}"
+        );
+
+        describe_index(&make_index(vec![0, 1], 2), InspectionOptions::default(), None)
+            .expect("complete embedding-table catalog on DIFFUSION_ENCODE must describe cleanly");
     }
 }

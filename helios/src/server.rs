@@ -1171,6 +1171,42 @@ pub(super) fn validate_encode_http_capabilities(
     }
     Ok(())
 }
+
+pub(crate) fn validate_bound_engram_graphs(
+    contract: &crate::model::PreparedContract,
+    manifest: &ExecutionManifest,
+) -> Result<()> {
+    if let Some(consumers) = crate::engram::explicit_contract_consumers(contract) {
+        if manifest.engram_graphs.is_none()
+            || manifest.graphs.iter().enumerate().any(|(i, g)| {
+                manifest.graph_consumes_engram(i) != consumers.contains(g.name.as_str())
+            })
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "embedding_tables consumers are not bound in ExecutionManifest",
+            ));
+        }
+    } else if manifest
+        .engram_graphs
+        .as_ref()
+        .is_some_and(|indices| !indices.is_empty())
+    {
+        return Err(Error::execution(
+            ExecutionError::Manifest,
+            "embedding_tables consumers are not bound in ExecutionManifest",
+        ));
+    }
+    if manifest.engram.is_some()
+        && !(0..manifest.graphs.len()).any(|i| manifest.graph_consumes_engram(i))
+    {
+        return Err(Error::execution(
+            ExecutionError::Manifest,
+            "bound embedding catalog has no consuming graph",
+        ));
+    }
+    Ok(())
+}
 impl Server {
     /// # Safety
     /// The caller owns stable, exclusive prepared resources until close confirms
@@ -1275,6 +1311,7 @@ impl Server {
                 .into());
             }
         }
+        validate_bound_engram_graphs(&model.contract, &manifest)?;
         let allowed_origins = normalize_allowed_origins(&config.allowed_origins)
             .map_err(|message| Error::admission(AdmissionError::Invalid, message))?;
         let run = run_id();

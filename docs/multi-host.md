@@ -41,11 +41,14 @@ frame does not extend that bound.
 A frame's completion deadline starts at `COMMIT` or when the frame reaches the head
 of the queue, whichever is later. An uncommitted head frame waiting for `READY` is
 also bounded to 120 seconds. Wall time still includes preparation and queueing.
-For graphs that consume Engram (`Prefill`, including `TerminalPrefill` and
-`ScoredPrefill`, `Decode`, `Mixed`, and `Speculative`), only successful demand reads
-from disk renew the 120-second stall limit. Advisory cache warming does not count.
-The total completion budget is 600 seconds. Other graph kinds have a fixed 120-second
-limit. Ranks coalesce demand reads into `DISK_PROGRESS` (`25`) reports carrying the
+For graphs that participate in Engram delivery (graphs declaring non-empty
+`embedding_tables` in the model contract, or the six autoregressive text-forward
+kinds—`Prefill`, `TerminalPrefill`, `ScoredPrefill`, `Decode`, `Mixed`, and
+`Speculative`—on legacy cores where all graphs omit `embedding_tables`), only
+successful demand reads from disk renew the 120-second stall limit. Advisory
+cache warming does not count. The total completion budget is 600 seconds.
+Non-participating graphs have a fixed 120-second limit. Ranks coalesce demand
+reads into `DISK_PROGRESS` (`25`) reports carrying the
 fence, graph index, and increasing report sequence. Rank zero relays progress to
 other waiting ranks. Reports do not acknowledge graph completion.
 

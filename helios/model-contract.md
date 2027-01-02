@@ -70,7 +70,24 @@ values must be reserved. Two fields require strict structural validation:
 - Every graph contract's `embedding_tables` indices are checked against the
   core's embedding-table catalog length; cores without embedding-table resources
   require empty `embedding_tables` on every graph, and out-of-range entries fail
-  with `graph requires an absent embedding-table resource`.
+  with `graph requires an absent embedding-table resource`. Only
+  embedding-consuming graph operations (`PREFILL`, `TERMINAL_PREFILL`,
+  `SCORED_PREFILL`, `DECODE`, `SPECULATIVE`, `MIXED`, and `DIFFUSION_ENCODE`)
+  may declare non-empty `embedding_tables`; all other graph operations (such as
+  `DIFFUSION_DENOISE`, `DIFFUSION_DECODE`, `VISION`, `AUDIO_ENCODE`, `ENCODE`,
+  `INIT`, `RESTORE`, `SNAPSHOT`, and `RESUME`) fail validation when
+  `embedding_tables` is non-empty. Participation is per-graph and whole-catalog:
+  every graph with non-empty `embedding_tables` must declare the same
+  deduplicated table index set covering the complete catalog `0..table_count`
+  (heterogeneous or partial per-graph table subsets are unsupported and rejected
+  fail-closed at contract validation and core staging). When any graph declares
+  non-empty `embedding_tables`, only those graphs participate in embedding-table
+  sizing, delivery, readiness readback, and disk-progress watchdog renewal;
+  legacy cores whose graphs all leave `embedding_tables` empty fall back to
+  autoregressive text-forward graphs only (never `DIFFUSION_ENCODE`), and
+  non-empty contracts carrying embedding-table resources with all-empty
+  `embedding_tables` and no legacy text-forward consuming graphs fail validation
+  with `embedding-table catalog lacks consuming graph operations`.
 
 ## Host values and graph state
 

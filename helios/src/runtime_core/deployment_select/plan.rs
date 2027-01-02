@@ -197,7 +197,16 @@ impl ServingProfile<'_> {
         } else {
             memory::minimum_kv_pages(active, cap.page_tokens, ceiling)?
         };
-        let (tokens, staging) = model::embedding_geometry(&self.embedding_groups, self.cores)?;
+        let explicit_consumers = self
+            .contract
+            .model_contract
+            .as_ref()
+            .and_then(|m| crate::engram::explicit_wire_consumers(&m.graphs));
+        let (tokens, staging) = model::embedding_geometry(
+            &self.embedding_groups,
+            self.cores,
+            explicit_consumers.as_ref(),
+        )?;
         let (embedding, queues) = model::embedding_profile(
             &self.embedding_groups,
             cap.engram.has_scale_planes,

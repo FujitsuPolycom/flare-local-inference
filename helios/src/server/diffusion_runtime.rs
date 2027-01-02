@@ -2607,6 +2607,7 @@ impl DiffusionRuntime {
             .persistent_workers
             .first()
             .and_then(PersistentWorkerDescriptor::reader);
+        let engram = super::runtime::collect_engram_stats(&manifest, peers.as_ref());
         let async_transfer_health = collect_async_transfer_health(&manifest, peers.as_ref());
         let prepared = Self::prepare_startup(
             &manifest,
@@ -2614,6 +2615,7 @@ impl DiffusionRuntime {
             queue_capacity,
             event_capacity,
             policy,
+            engram,
             persistent_worker,
             async_transfer_health,
         )?;
@@ -2633,12 +2635,14 @@ impl DiffusionRuntime {
         E: DiffusionExecutor,
         F: FnOnce() -> Result<E> + Send + 'static,
     {
+        let engram = super::runtime::collect_engram_stats(manifest, None);
         let prepared = Self::prepare_startup(
             manifest,
             config,
             queue_capacity,
             event_capacity,
             policy,
+            engram,
             None,
             Vec::new(),
         )?;
@@ -2652,10 +2656,12 @@ impl DiffusionRuntime {
         queue_capacity: usize,
         event_capacity: usize,
         policy: DiffusionPolicyConfig,
+        engram: Vec<Arc<crate::engram::Stats>>,
         persistent_worker: Option<crate::execution::PersistentWorkerReader>,
         async_transfer_health: Vec<crate::execution::AsyncTransferHealth>,
     ) -> std::result::Result<PreparedDiffusionStartup, super::StartFailure> {
         crate::model::catalog::validate(&config, manifest)?;
+        super::validate_bound_engram_graphs(&config.contract, manifest)?;
         super::observation::initialize_clock();
         if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
             return Err("invalid native request/event queue capacity".into());
@@ -2676,6 +2682,7 @@ impl DiffusionRuntime {
             config.decode_weight_bytes,
             config.completion_token_capacity,
         );
+        metrics.engram = engram;
         metrics.persistent_worker = persistent_worker;
         metrics.async_transfer_health = async_transfer_health;
         let metrics = Arc::new(metrics);
@@ -3847,7 +3854,7 @@ pub(crate) mod tests {
             shared_host_kv: None, copy_gate: None, offload: None,
             collectives: None,
             async_transfers: None,
-            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(),
+            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(), engram_graphs: None,
         };
 
         let iteration_bounds = IterationBounds {
@@ -7406,5 +7413,322 @@ pub(crate) mod tests {
             ));
         }
         assert_eq!(pause_epoch.load(Ordering::Acquire) & 1, 0);
+    }
+
+    #[tokio::test]
+    async fn diffusion_runtime_with_embedding_tables_exposes_engram_metrics() {
+        let (mut manifest, mut config) = test_diffusion_manifest_and_config(vec![]);
+        config
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.kind == GraphOperation::DiffusionEncode)
+            .unwrap()
+            .embedding_tables = vec![0];
+        manifest.bind_engram_graphs(&config.contract);
+        assert_eq!(manifest.engram_graphs, Some(vec![0]));
+
+        // Startup must fail closed when DiffusionEncode declares embedding_tables without a bound
+        // engram resource on the manifest.
+        let unbound_manifest = manifest.clone();
+        let unbound_err = match DiffusionRuntime::start_with_executor(
+            &manifest,
+            config.clone(),
+            8,
+            32,
+            DiffusionPolicyConfig::default(),
+            move || {
+                Ok(MockDiffusionExecutor::new(
+                    unbound_manifest,
+                    Arc::new(|w, h, _| vec![42u8; (w * h * 3) as usize]),
+                ))
+            },
+        ) {
+            Ok(_) => panic!("expected DiffusionRuntime startup to reject missing engram binding"),
+            Err(err) => err.message.to_string(),
+        };
+        assert!(
+            unbound_err.contains("absent embedding-table resource"),
+            "{unbound_err}"
+        );
+
+        let binding = crate::engram::Shared::binding_fixture(1);
+        binding.shared.stats().record_for_test(2, 4096, 0, 0);
+        manifest.engram = Some(binding);
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_exec = recorded.clone();
+        let exec_manifest = manifest.clone();
+        let runtime = DiffusionRuntime::start_with_executor(
+            &manifest,
+            config,
+            8,
+            32,
+            DiffusionPolicyConfig::default(),
+            move || {
+                let mut exec = MockDiffusionExecutor::new(
+                    exec_manifest,
+                    Arc::new(|w, h, seed| vec![(seed & 0xff) as u8; (w * h * 3) as usize]),
+                );
+                exec.recorded = recorded_exec;
+                Ok(exec)
+            },
+        )
+        .unwrap();
+
+        let mut gens = runtime
+            .generate(vec![DiffusionRequest {
+                prompt_tokens: vec![1, 2, 3],
+                prompt_positions: Vec::new(),
+                vision_token_indices: Vec::new(),
+                vision_images: Vec::new(),
+                resolution_index: 0,
+                total_steps: 2,
+                seed: 42,
+                core_parameters: BTreeMap::new(),
+                partial_images: 0,
+                cohort: AdapterCohort::base(),
+            }])
+            .unwrap();
+        let mut progress_steps = Vec::new();
+        let mut decoded = None;
+        while let Some(ev) = gens[0].events.recv().await {
+            match ev {
+                DiffusionEvent::Progress { step, total_steps } => {
+                    assert_eq!(total_steps, 2);
+                    progress_steps.push(step);
+                }
+                DiffusionEvent::Completed(img) => {
+                    decoded = Some(img);
+                    break;
+                }
+                DiffusionEvent::Preview { .. }
+                | DiffusionEvent::CompletedVideo(_)
+                | DiffusionEvent::CompletedAudio(_) => {
+                    panic!("unexpected non-image completion")
+                }
+                DiffusionEvent::Error(err) => panic!("unexpected diffusion error: {err}"),
+            }
+        }
+        assert_eq!(progress_steps, vec![1, 2]);
+        let img = decoded.expect("expected decoded image");
+        assert_eq!((img.width, img.height), (16, 16));
+        assert_eq!(img.bytes, vec![42u8; 16 * 16 * 3]);
+        {
+            let kinds: Vec<GraphKind> = recorded.lock().unwrap().iter().map(|s| s.kind).collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    GraphKind::DiffusionEncode,
+                    GraphKind::DiffusionDenoise,
+                    GraphKind::DiffusionDenoise,
+                    GraphKind::DiffusionDecode,
+                ]
+            );
+        }
+
+        let rendered = runtime.metrics().render();
+        assert!(rendered.contains("flare_engram_gathers_total 2\n"), "{rendered}");
+        assert!(rendered.contains("flare_engram_row_cache_bytes 4096\n"), "{rendered}");
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+
+        // Non-engram diffusion core must stay unaffected and omit flare_engram_* metrics.
+        let (plain_manifest, plain_config) = test_diffusion_manifest_and_config(vec![]);
+        let plain_exec_manifest = plain_manifest.clone();
+        let plain_runtime = DiffusionRuntime::start_with_executor(
+            &plain_manifest,
+            plain_config,
+            8,
+            32,
+            DiffusionPolicyConfig::default(),
+            move || {
+                Ok(MockDiffusionExecutor::new(
+                    plain_exec_manifest,
+                    Arc::new(|w, h, _| vec![42u8; (w * h * 3) as usize]),
+                ))
+            },
+        )
+        .unwrap();
+        assert!(!plain_runtime.metrics().render().contains("flare_engram_"));
+        let plain_shutdown = plain_runtime.close();
+        assert!(plain_shutdown.drained);
+        assert!(plain_shutdown.error.is_none());
+    }
+
+    #[test]
+    fn diffusion_runtime_rejects_unbound_or_mismatched_engram_graphs() {
+        let (mut manifest, mut config) = test_diffusion_manifest_and_config(vec![]);
+        config
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.kind == GraphOperation::DiffusionEncode)
+            .unwrap()
+            .embedding_tables = vec![0];
+        manifest.engram = Some(crate::engram::Shared::binding_fixture(1));
+
+        for (label, engram_graphs) in [("unbound None", None), ("mismatched empty", Some(vec![]))] {
+            let mut candidate = manifest.clone();
+            candidate.engram_graphs = engram_graphs;
+            let exec_manifest = candidate.clone();
+            let err = match DiffusionRuntime::start_with_executor(
+                &candidate,
+                config.clone(),
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    Ok(MockDiffusionExecutor::new(
+                        exec_manifest,
+                        Arc::new(|w, h, _| vec![42u8; (w * h * 3) as usize]),
+                    ))
+                },
+            ) {
+                Ok(_) => panic!("expected DiffusionRuntime::start_with_executor to reject {label}"),
+                Err(err) => err,
+            };
+            assert!(err.drained, "{label}: startup failure must report drained");
+            assert!(
+                matches!(err.message, Error::Execution(ExecutionError::Manifest(_))),
+                "{label}: expected ExecutionError::Manifest, got {:?}",
+                err.message
+            );
+            assert!(
+                err.message
+                    .to_string()
+                    .contains("embedding_tables consumers are not bound in ExecutionManifest"),
+                "{label}: unexpected message: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn diffusion_runtime_rejects_nonempty_engram_graphs_without_contract_consumers() {
+        let (mut manifest, config) = test_diffusion_manifest_and_config(vec![]);
+        manifest.engram_graphs = None;
+        crate::server::validate_bound_engram_graphs(&config.contract, &manifest).unwrap();
+        manifest.engram_graphs = Some(vec![]);
+        crate::server::validate_bound_engram_graphs(&config.contract, &manifest).unwrap();
+
+        manifest.engram_graphs = Some(vec![0]);
+        let exec_manifest = manifest.clone();
+        let err = match DiffusionRuntime::start_with_executor(
+            &manifest,
+            config,
+            8,
+            32,
+            DiffusionPolicyConfig::default(),
+            move || {
+                Ok(MockDiffusionExecutor::new(
+                    exec_manifest,
+                    Arc::new(|w, h, _| vec![42u8; (w * h * 3) as usize]),
+                ))
+            },
+        ) {
+            Ok(_) => panic!("expected DiffusionRuntime::start_with_executor to reject spurious engram_graphs"),
+            Err(err) => err,
+        };
+        assert!(err.drained, "startup failure must report drained");
+        assert!(
+            matches!(err.message, Error::Execution(ExecutionError::Manifest(_))),
+            "expected ExecutionError::Manifest, got {:?}",
+            err.message
+        );
+        assert!(
+            err.message
+                .to_string()
+                .contains("embedding_tables consumers are not bound in ExecutionManifest"),
+            "unexpected message: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn diffusion_runtime_rejects_bound_engram_catalog_with_zero_consumers() {
+        let (mut manifest, config) = test_diffusion_manifest_and_config(vec![]);
+        // Unbound manifest without consumers remains valid.
+        manifest.engram = None;
+        manifest.engram_graphs = None;
+        crate::server::validate_bound_engram_graphs(&config.contract, &manifest).unwrap();
+        manifest.engram_graphs = Some(vec![]);
+        crate::server::validate_bound_engram_graphs(&config.contract, &manifest).unwrap();
+
+        // Bound embedding catalog with zero consuming graphs must fail closed both for
+        // explicit empty `Some(vec![])` and for legacy `None` on a diffusion-only manifest.
+        manifest.engram = Some(crate::engram::Shared::binding_fixture(1));
+        for (label, engram_graphs) in [("explicit empty", Some(vec![])), ("legacy None", None)] {
+            let mut candidate = manifest.clone();
+            candidate.engram_graphs = engram_graphs;
+            let err = crate::server::validate_bound_engram_graphs(&config.contract, &candidate)
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Execution(ExecutionError::Manifest(_))),
+                "{label}: expected ExecutionError::Manifest, got {err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("bound embedding catalog has no consuming graph"),
+                "{label}: unexpected message: {err}"
+            );
+        }
+
+        // Explicit consumer declared in contract but absent from manifest.graphs passes
+        // contract-level embedding_tables validation, then fails closed at startup via
+        // `validate_bound_engram_graphs` when `manifest.engram.is_some()` and
+        // `engram_graphs = Some(vec![])`.
+        let mut pruned_config = config.clone();
+        pruned_config.contract.graphs.push(crate::model::testing::graph_contract(
+            "pruned_diffusion_encode",
+            GraphOperation::DiffusionEncode,
+            vec![0],
+        ));
+        let mut pruned_manifest = manifest.clone();
+        pruned_manifest.engram_graphs = Some(vec![]);
+        let err = crate::server::validate_bound_engram_graphs(&pruned_config.contract, &pruned_manifest)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Execution(ExecutionError::Manifest(_))),
+            "expected ExecutionError::Manifest, got {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("bound embedding catalog has no consuming graph"),
+            "unexpected message: {err}"
+        );
+
+        let exec_manifest = pruned_manifest.clone();
+        let start_err = match DiffusionRuntime::start_with_executor(
+            &pruned_manifest,
+            pruned_config,
+            8,
+            32,
+            DiffusionPolicyConfig::default(),
+            move || {
+                Ok(MockDiffusionExecutor::new(
+                    exec_manifest,
+                    Arc::new(|w, h, _| vec![42u8; (w * h * 3) as usize]),
+                ))
+            },
+        ) {
+            Ok(_) => panic!("expected DiffusionRuntime::start_with_executor to reject pruned zero-consumer catalog"),
+            Err(err) => err,
+        };
+        assert!(start_err.drained, "startup failure must report drained");
+        assert!(
+            matches!(start_err.message, Error::Execution(ExecutionError::Manifest(_))),
+            "expected ExecutionError::Manifest, got {:?}",
+            start_err.message
+        );
+        assert!(
+            start_err
+                .message
+                .to_string()
+                .contains("bound embedding catalog has no consuming graph"),
+            "unexpected message: {}",
+            start_err.message
+        );
     }
 }

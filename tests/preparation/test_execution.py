@@ -146,11 +146,27 @@ def test_rectangular_round_declares_complete_geometry(monkeypatch):
             graph["packed_token_capacity"]) == (4, 5, 6, 24)
 
 
-def test_resident_binding_is_retained_for_diagnostics_and_excluded_from_export(monkeypatch):
-    import flare_heliopause
+def _prepared_model_with_engram(monkeypatch, *, server_config=None):
     from ignition.preparation.model import PreparedModel
 
     catalog, binding, events = {"vocabulary": 32, "tables": []}, object(), {"ready": 123}
+    spans = [(4096, 4), (8192, 8), (12288, 2048), (16384, 128), (20480, 1)]
+    model = _execution(
+        model_class=PreparedModel,
+        server_config={} if server_config is None else server_config,
+        memory_report={},
+        session=None,
+        embedding_catalog=catalog,
+        export_events=events,
+    )
+    monkeypatch.setattr(model, "_validate_resources", lambda: (9, [11, 12], spans))
+    return model, catalog, binding, events
+
+
+def test_resident_binding_is_retained_for_diagnostics_and_excluded_from_export(monkeypatch):
+    import flare_heliopause
+
+    model, catalog, binding, events = _prepared_model_with_engram(monkeypatch)
     calls = []
 
     class Resident:
@@ -163,16 +179,45 @@ def test_resident_binding_is_retained_for_diagnostics_and_excluded_from_export(m
             return binding
 
     monkeypatch.setattr(flare_heliopause, "EmbeddingTables", Resident)
-    model = _execution(model_class=PreparedModel, server_config={}, memory_report={}, session=None,
-                       embedding_catalog=catalog, export_events=events)
-    spans = [(4096, 4), (8192, 8), (12288, 2048), (16384, 128), (20480, 1)]
-    monkeypatch.setattr(model, "_validate_resources", lambda: (9, [11, 12], spans))
     owner = model.prepare_embedding_tables(descriptors=[31, 32])
     assert calls == [(catalog, [31, 32])]
     assert model.embedding_tables is owner and model.manifest()["engram"] is binding
     assert "engram" not in model.manifest(all_variants=True)
     with pytest.raises(RuntimeError, match="existing attachment"):
         model.prepare_embedding_tables()
+
+
+def test_prepare_embedding_tables_forwards_contract_json(monkeypatch):
+    import json
+    import flare_heliopause
+
+    contract = {
+        "graphs": [
+            {"graph": "diffusion_encode", "kind": "diffusion_encode", "embedding_tables": [0]}
+        ]
+    }
+    bind_kwargs = []
+
+    for server_config, expected in [({"model_contract": contract}, contract), ({}, None)]:
+        model, catalog, binding, events = _prepared_model_with_engram(
+            monkeypatch, server_config=server_config
+        )
+
+        class Resident:
+            def __init__(self, supplied, *, descriptors):
+                assert supplied == catalog
+
+            def bind(self, manifest, supplied_events, **kwargs):
+                assert supplied_events == events
+                bind_kwargs.append(kwargs)
+                return binding
+
+        monkeypatch.setattr(flare_heliopause, "EmbeddingTables", Resident)
+        model.prepare_embedding_tables()
+        if expected is None:
+            assert bind_kwargs[-1] == {}
+        else:
+            assert json.loads(bind_kwargs[-1]["contract_json"]) == expected
 
 
 def test_resident_tables_reject_an_extension_without_table_registration_before_cuda(monkeypatch):

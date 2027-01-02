@@ -4348,6 +4348,7 @@ mod cuda_tests {
             video_outputs: vec![],
             audio_output_graphs: vec![],
             stream_priority: Default::default(),
+            engram_graphs: None,
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -4805,6 +4806,7 @@ mod cuda_tests {
                 video_outputs: vec![],
                 audio_output_graphs: vec![],
                 stream_priority: Default::default(),
+                engram_graphs: None,
                 tuning_graphs: vec![],
                 persistent_workers: vec![],
             };

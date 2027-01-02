@@ -64,7 +64,7 @@ pub use transport::{
 pub use worker::{ExecutionWorker, OwnedUpload};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use manifest::{
     ABI_VERSION, AsyncTransferHealth, BufferDescriptor, CollectiveHandle, CollectiveTransport,

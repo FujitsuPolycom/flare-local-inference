@@ -63,12 +63,12 @@ fn highest_fitting_slots(
 }
 
 /// Authenticated metadata and pinned input files shared by startup catalog selections.
-struct LoadCatalog {
+struct LoadCatalog<F = FilesRef> {
     core_envelope_digest: [u8; 32],
     model_identity: String,
     rank_initializers: Vec<crate::core::schema::RankSignedInitializers>,
     cores: Vec<Core>,
-    files: FilesRef,
+    files: F,
     config: serde_json::Value,
     cluster: Option<ClusterRank>,
     roce: Vec<Option<RoceSpec>>,
@@ -104,11 +104,11 @@ pub(super) fn embedding_groups(
 pub(super) fn embedding_geometry(
     engram: &[EmbeddingGroup],
     cores: &[Core],
+    explicit_consumers: Option<&std::collections::HashSet<&str>>,
 ) -> Result<(Vec<usize>, u64)> {
     let engram_tokens = engram.iter().map(|(_, ranks)| {
         ranks.iter().flat_map(|rank| cores[*rank].execution.iter().flat_map(|exec| &exec.graphs))
-            .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
-                .is_ok_and(crate::engram::consumes))
+            .filter(|graph| crate::engram::graph_consumes(graph, explicit_consumers))
             .map(|graph| super::protobuf::size(graph.packed_tokens()))
             .collect::<Result<Vec<_>>>()?.into_iter().max()
             .ok_or_else(|| invalid("embedding tables lack a consuming graph"))
@@ -842,8 +842,14 @@ impl LoadCatalog {
             .contract
             .take()
             .ok_or_else(|| invalid("model core lacks a typed serving contract"))?;
+        let table_count = descriptor
+            .engram
+            .as_ref()
+            .map_or(0, |engram| engram.tables.len());
         let mode = match serving.model_contract.as_ref() {
-            Some(model) => crate::core::schema::validate_contract_mode(model)?,
+            Some(model) => {
+                crate::core::schema::validate_contract_mode_with_tables(model, Some(table_count))?
+            }
             None => crate::core::schema::ContractMode::Text,
         };
         if mode == crate::core::schema::ContractMode::Adapter || descriptor.adapter.is_some() {
@@ -917,7 +923,9 @@ impl LoadCatalog {
         };
         Ok((catalog, phase))
     }
+}
 
+impl<F: Files> LoadCatalog<F> {
     fn stage(&mut self, devices: &[i32], phase: crate::startup::Phase) -> Result<StagedCatalog> {
         let Self {
             cores,
@@ -929,8 +937,14 @@ impl LoadCatalog {
             options,
             ..
         } = self;
-        let files = &*files;
+        let files: &F = files;
+        let prepared: crate::model::PreparedContract =
+            serde_json::from_value(server_config["model_contract"].clone())
+                .map_err(|error| invalid(format!("invalid prepared contract: {error}")))?;
         let table_count = tables.as_ref().map_or(0, |catalog| catalog.tables.len());
+        crate::model::contract::validate_contract_embedding_tables(&prepared, table_count)
+            .map_err(|error| invalid(error.to_string()))?;
+        let explicit_consumers = crate::engram::explicit_contract_consumers(&prepared);
         let engram = if let Some(catalog) = tables.as_ref() {
             let mut prefetch = vec![None; table_count];
             embedding_groups(cores, |local, core| {
@@ -943,6 +957,7 @@ impl LoadCatalog {
                     core,
                     rank,
                     world,
+                    explicit_consumers.as_ref(),
                     &mut prefetch,
                 )
             })?
@@ -972,18 +987,8 @@ impl LoadCatalog {
             // Advisory host key with no planes to share: load_catalog drops the inert
             // share context with a startup note, so the load is provably private-tables.
         }
-        let (engram_tokens, staging_bytes) = embedding_geometry(&engram, cores)?;
-        let prepared: crate::model::PreparedContract =
-            serde_json::from_value(server_config["model_contract"].clone())
-                .map_err(|error| invalid(format!("invalid prepared contract: {error}")))?;
-        if prepared
-            .graphs
-            .iter()
-            .flat_map(|g| &g.embedding_tables)
-            .any(|table| *table as usize >= table_count)
-        {
-            return Err(invalid("graph requires an absent embedding-table resource"));
-        }
+        let (engram_tokens, staging_bytes) =
+            embedding_geometry(&engram, cores, explicit_consumers.as_ref())?;
         validate_staged_state_geometry(&prepared, server_config, cores)?;
         stage_memory_layout(cores)?;
         validate_peer_memory(cores, peer_memory)?;
@@ -1732,7 +1737,9 @@ impl NativeModel {
                             codec_gpu_module.as_deref(),
                         )?;
                     }
-                    (engram_tokens, staging_bytes) = embedding_geometry(&engram, cores)?;
+                    let explicit_consumers = crate::engram::explicit_contract_consumers(&prepared);
+                    (engram_tokens, staging_bytes) =
+                        embedding_geometry(&engram, cores, explicit_consumers.as_ref())?;
                 }
             }
             let has_engram = !engram.is_empty();
@@ -3654,6 +3661,7 @@ impl NativeModel {
                 if let Some(contract) = &contract {
                     manifest.bind_video_outputs(contract)?;
                     manifest.bind_audio_outputs(contract);
+                    manifest.bind_engram_graphs(contract);
                 }
                 manifest.copy_gate = self.copy_gate.clone();
                 manifest.offload = self.offload.binding(index).map(|b| {
@@ -6769,5 +6777,403 @@ mod identity_tests {
         assert_eq!(tp, 2);
         let ordinal = cluster.as_ref().map_or(0usize, |c| c.rank);
         assert_eq!(ordinal, 1);
+    }
+
+    #[test]
+    fn load_catalog_open_validates_diffusion_encode_embedding_tables() {
+        use super::super::protection::legacy_tests::Fixture;
+        use super::protobuf::wire;
+
+        let open_case = |graphs: Vec<wire::GraphContract>, table_count: usize| {
+            let (_fixture, authorized) = Fixture::authorized_with(|index| {
+                index.assets.clear();
+                index.sampling_defaults = None;
+                index.frontend = Some(wire::FrontendSettings {
+                    tokenizer: Some(Default::default()),
+                    ..Default::default()
+                });
+                index.engram = (table_count > 0).then(|| wire::Engram {
+                    tables: (0..table_count)
+                        .map(|_| wire::EngramTable::default())
+                        .collect(),
+                    ..Default::default()
+                });
+                index.contract = Some(wire::ServingContract {
+                    model_id: "diff-open".into(),
+                    identity: "diff-open".into(),
+                    max_sequence_tokens: 16,
+                    prefill_chunk_size: 16,
+                    pages: 0,
+                    state_rows: 1,
+                    page_tokens: 16,
+                    model_contract: Some(wire::ModelContract {
+                        version: 3,
+                        vocabulary: 16,
+                        graphs,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                let bundle = &mut index.ranks[0];
+                bundle.architecture = vec![12, 0];
+                bundle.context = Some(Default::default());
+                bundle.allocations.push(wire::Allocation {
+                    name: "weights".into(),
+                    nbytes: 4096,
+                    alignment: 4096,
+                    memory: wire::Memory::Device as i32,
+                    ..Default::default()
+                });
+                for name in ["diffusion_encode", "diffusion_denoise", "diffusion_decode"] {
+                    bundle.graphs.push(wire::GraphIndex {
+                        name: name.into(),
+                        resource: "kernel".into(),
+                        node_count: 1,
+                        ..Default::default()
+                    });
+                }
+                bundle.execution = Some(wire::Execution {
+                    max_active: 1,
+                    graphs: vec![
+                        wire::ExecutionGraph {
+                            name: "diffusion_encode".into(),
+                            kind: "diffusion_encode".into(),
+                            sampling_mode: "general".into(),
+                            batch_capacity: 1,
+                            token_capacity: 16,
+                            ..Default::default()
+                        },
+                        wire::ExecutionGraph {
+                            name: "diffusion_denoise".into(),
+                            kind: "diffusion_denoise".into(),
+                            sampling_mode: "general".into(),
+                            batch_capacity: 1,
+                            token_capacity: 16,
+                            ..Default::default()
+                        },
+                        wire::ExecutionGraph {
+                            name: "diffusion_decode".into(),
+                            kind: "diffusion_decode".into(),
+                            sampling_mode: "general".into(),
+                            batch_capacity: 1,
+                            token_capacity: 16,
+                            output_bindings: vec![wire::OutputReadback {
+                                buffer_name: "rgb_out".into(),
+                                rank_zero_only: true,
+                            }],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                });
+            });
+            LoadCatalog::open(
+                authorized,
+                &[0],
+                &LoadOptions::default(),
+                &StartupProgress::silent(),
+            )
+            .map(|(catalog, _)| catalog.engram.as_ref().map_or(0, |e| e.tables.len()))
+        };
+        let graph = |name: &str, kind: wire::GraphOperation, embedding_tables: Vec<u32>| {
+            wire::GraphContract {
+                graph: name.into(),
+                kind: kind as i32,
+                embedding_tables,
+                ..Default::default()
+            }
+        };
+
+        // Valid complete-catalog DIFFUSION_ENCODE opens cleanly before staging.
+        let count = open_case(
+            vec![graph("diffusion_encode", wire::GraphOperation::DiffusionEncode, vec![0, 1])],
+            2,
+        )
+        .expect("complete embedding-table catalog on DIFFUSION_ENCODE must open cleanly");
+        assert_eq!(count, 2);
+
+        // Absent catalog, partial subset, and non-consuming operation fail closed in LoadCatalog::open.
+        let absent_err = open_case(
+            vec![graph("diffusion_encode", wire::GraphOperation::DiffusionEncode, vec![0])],
+            0,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(absent_err.contains("absent embedding-table resource"), "{absent_err}");
+
+        let partial_err = open_case(
+            vec![graph("diffusion_encode", wire::GraphOperation::DiffusionEncode, vec![0])],
+            2,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(partial_err.contains("complete embedding-table catalog"), "{partial_err}");
+
+        let non_consuming_err = open_case(
+            vec![
+                graph("diffusion_encode", wire::GraphOperation::DiffusionEncode, vec![]),
+                graph("diffusion_denoise", wire::GraphOperation::DiffusionDenoise, vec![0]),
+            ],
+            1,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            non_consuming_err.contains("embedding_tables belong only to embedding-consuming"),
+            "{non_consuming_err}"
+        );
+    }
+
+    #[test]
+    fn load_catalog_stage_sizes_diffusion_encode_and_omni_and_rejects_invalid_tables() {
+        use super::super::engram::tests::{StubFiles, engram_stage_buffers, xor_modulo_table};
+        use super::super::format::Allocation;
+        use super::protobuf::wire;
+        use crate::model::contract::{GraphContract, GraphOperation};
+        use crate::model::testing::graph_contract;
+
+        let tokens = 16u64;
+        let heads = 24u64;
+        let make_table = |layer: u32| xor_modulo_table(layer, 4, None, false);
+
+        let make_catalog = |contract_graphs: Vec<GraphContract>,
+                            exec_graphs: Vec<wire::ExecutionGraph>,
+                            engram_tables: Option<Vec<wire::EngramTable>>| {
+            let mut prepared = crate::model::testing::metadata();
+            prepared.graphs = contract_graphs;
+            let graphs = exec_graphs
+                .iter()
+                .map(|g| super::super::format::Graph {
+                    name: g.name.clone(),
+                    flags: 0,
+                    resource: format!("graphs/{}.bin", g.name),
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: Vec::new(),
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                })
+                .collect();
+            let mut buffers = vec![
+                wire::Buffer {
+                    name: "state_pool".into(),
+                    dtype: "uint8".into(),
+                    shape: vec![5, 64],
+                    strides: vec![64, 1],
+                    nbytes: 320,
+                    reference: Some(wire::Reference {
+                        allocation: "state_rows".into(),
+                        offset: 0,
+                    }),
+                },
+                wire::Buffer {
+                    name: "memory_capacity".into(),
+                    dtype: "int64".into(),
+                    shape: vec![2],
+                    strides: vec![1],
+                    nbytes: 16,
+                    reference: Some(wire::Reference {
+                        allocation: "weights".into(),
+                        offset: 0,
+                    }),
+                },
+            ];
+            buffers.extend(engram_stage_buffers(1, tokens, heads));
+            let core = Core {
+                resources: Default::default(),
+                architecture: [12, 0],
+                allocations: vec![
+                    Allocation {
+                        name: "weights".into(),
+                        nbytes: 4096,
+                        alignment: 256,
+                        file: None,
+                        data_spans: Vec::new(),
+                        sources: Vec::new(),
+                        relocations: Vec::new(),
+                        address: Some(0x2000_0000_0000),
+                        memory: Memory::Device,
+                        sizing: None,
+                    },
+                    Allocation {
+                        name: "state_rows".into(),
+                        nbytes: 0,
+                        alignment: 65536,
+                        file: None,
+                        data_spans: Vec::new(),
+                        sources: Vec::new(),
+                        relocations: Vec::new(),
+                        address: Some(0x2000_0100_0000),
+                        memory: Memory::Device,
+                        sizing: Some(wire::Sizing {
+                            capacity: 0,
+                            unit_bytes: 64,
+                            minimum: 0,
+                            maximum: 8,
+                            pin_in_device: false,
+                        }),
+                    },
+                ],
+                modules: Vec::new(),
+                functions: Vec::new(),
+                graphs,
+                reservations: vec![Reservation {
+                    address: 0x2000_0000_0000,
+                    nbytes: 0x0200_0000,
+                }],
+                execution: Some(wire::Execution {
+                    abi_version: 1,
+                    completion_token_capacity: 8,
+                    max_active: 1,
+                    input_frame_bytes: 64,
+                    buffers,
+                    graphs: exec_graphs,
+                    ..Default::default()
+                }),
+                context: Default::default(),
+                strided_initializers: Vec::new(),
+                external_extents: Vec::new(),
+                events: vec!["engram_1_ready".into()],
+            };
+            LoadCatalog {
+                core_envelope_digest: [0u8; 32],
+                model_identity: String::new(),
+                rank_initializers: vec![Default::default()],
+                cores: vec![core],
+                files: StubFiles::new(),
+                config: serde_json::json!({
+                    "model_contract": prepared,
+                    "state_rows": 4,
+                }),
+                cluster: None,
+                roce: vec![None],
+                peer_memory: Vec::new(),
+                engram: engram_tables.map(|tables| wire::Engram {
+                    token_map: vec![0, 1, 2, 3],
+                    pad_token_id: 2,
+                    compressed_vocabulary: 4,
+                    tables,
+                }),
+                options: LoadOptions::default(),
+                prepared_active: 1,
+                #[cfg(target_os = "linux")]
+                embedding_table_sharing: None,
+            }
+        };
+
+        let encode_exec = wire::ExecutionGraph {
+            name: "diffusion_encode".into(),
+            kind: "diffusion_encode".into(),
+            batch_capacity: 1,
+            token_capacity: tokens,
+            packed_token_capacity: tokens,
+            input_bindings: vec![wire::InputBinding {
+                buffer_name: "engram_1_hashes".into(),
+                host_offset: 0,
+                nbytes: tokens * heads * 8,
+            }],
+            ..Default::default()
+        };
+        let denoise_exec = wire::ExecutionGraph {
+            name: "diffusion_denoise".into(),
+            kind: "diffusion_denoise".into(),
+            batch_capacity: 1,
+            token_capacity: 64,
+            packed_token_capacity: 64,
+            ..Default::default()
+        };
+        let prefill_exec = wire::ExecutionGraph {
+            name: "prefill_256".into(),
+            kind: "prefill".into(),
+            batch_capacity: 1,
+            token_capacity: 256,
+            packed_token_capacity: 256,
+            ..Default::default()
+        };
+
+        // Pure-diffusion core declaring embedding_tables on DiffusionEncode stages cleanly.
+        let mut pure = make_catalog(
+            vec![
+                graph_contract("diffusion_encode", GraphOperation::DiffusionEncode, vec![0]),
+                graph_contract("diffusion_denoise", GraphOperation::DiffusionDenoise, vec![]),
+            ],
+            vec![encode_exec.clone(), denoise_exec.clone()],
+            Some(vec![make_table(1)]),
+        );
+        let staged_pure = pure
+            .stage(&[0], StartupProgress::silent().phase("Stage pure", None))
+            .unwrap();
+        assert_eq!(staged_pure.engram.len(), 1);
+        assert_eq!(staged_pure.engram_tokens, vec![tokens as usize]);
+        let expected_staging =
+            crate::engram::staging_bytes(&staged_pure.engram[0].0, tokens as usize, 1).unwrap();
+        assert_eq!(staged_pure.staging_bytes, expected_staging);
+
+        // Omni core with wider Prefill(256) and embedding_tables only on DiffusionEncode(16)
+        // sizes staging to DiffusionEncode(16) and does not require hashes on Prefill.
+        let mut omni = make_catalog(
+            vec![
+                graph_contract("prefill_256", GraphOperation::Prefill, vec![]),
+                graph_contract("diffusion_encode", GraphOperation::DiffusionEncode, vec![0]),
+                graph_contract("diffusion_denoise", GraphOperation::DiffusionDenoise, vec![]),
+            ],
+            vec![prefill_exec, encode_exec.clone(), denoise_exec.clone()],
+            Some(vec![make_table(1)]),
+        );
+        let staged_omni = omni
+            .stage(&[0], StartupProgress::silent().phase("Stage omni", None))
+            .unwrap();
+        assert_eq!(staged_omni.engram_tokens, vec![tokens as usize]);
+        assert_eq!(staged_omni.staging_bytes, expected_staging);
+
+        // Absent catalog (engram: None) with non-empty embedding_tables fails closed.
+        let mut absent = make_catalog(
+            vec![graph_contract(
+                "diffusion_encode",
+                GraphOperation::DiffusionEncode,
+                vec![0],
+            )],
+            vec![encode_exec.clone()],
+            None,
+        );
+        let err = absent
+            .stage(&[0], StartupProgress::silent().phase("Stage absent", None))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("absent embedding-table resource"), "{err}");
+
+        // Partial subset ([0] against a 2-table catalog) fails closed.
+        let mut partial = make_catalog(
+            vec![graph_contract(
+                "diffusion_encode",
+                GraphOperation::DiffusionEncode,
+                vec![0],
+            )],
+            vec![encode_exec.clone()],
+            Some(vec![make_table(1), make_table(2)]),
+        );
+        let err = partial
+            .stage(&[0], StartupProgress::silent().phase("Stage partial", None))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("complete embedding-table catalog"), "{err}");
+
+        // Pure-diffusion core leaving embedding_tables empty fails closed (legacy never opts in).
+        let mut legacy = make_catalog(
+            vec![
+                graph_contract("diffusion_encode", GraphOperation::DiffusionEncode, vec![]),
+                graph_contract("diffusion_denoise", GraphOperation::DiffusionDenoise, vec![]),
+            ],
+            vec![encode_exec, denoise_exec],
+            Some(vec![make_table(1)]),
+        );
+        let err = legacy
+            .stage(&[0], StartupProgress::silent().phase("Stage legacy", None))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("lacks consuming graph operations"), "{err}");
     }
 }

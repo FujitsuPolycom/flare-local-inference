@@ -524,6 +524,7 @@ fn execution_manifest_with_grammar_mode(
         video_outputs: Vec::new(),
         audio_output_graphs: Vec::new(),
         stream_priority: Default::default(),
+        engram_graphs: None,
         tuning_graphs,
         persistent_workers,
     })
@@ -569,6 +570,17 @@ fn reject_in_process_persistent_worker(manifest: &ExecutionManifest) -> PyResult
     Ok(())
 }
 
+pub(crate) fn parse_validated_engram_contract(
+    contract_json: &str,
+    table_count: usize,
+) -> PyResult<crate::model::PreparedContract> {
+    let contract: crate::model::PreparedContract = serde_json::from_str(contract_json)
+        .map_err(|error| PyValueError::new_err(format!("invalid prepared storage contract: {error}")))?;
+    crate::model::contract::validate_contract_embedding_tables(&contract, table_count)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(contract)
+}
+
 fn bind_contract_outputs(
     manifest: &mut ExecutionManifest,
     contract_json: Option<&str>,
@@ -576,12 +588,22 @@ fn bind_contract_outputs(
     let Some(contract_json) = contract_json else {
         return Ok(());
     };
-    let contract: crate::model::PreparedContract = serde_json::from_str(contract_json)
-        .map_err(|error| PyValueError::new_err(format!("invalid prepared storage contract: {error}")))?;
+    let contract = parse_validated_engram_contract(
+        contract_json,
+        manifest.engram.as_ref().map_or(0, crate::engram::Binding::table_count),
+    )?;
     manifest
         .bind_video_outputs(&contract)
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
     manifest.bind_audio_outputs(&contract);
+    manifest.bind_engram_graphs(&contract);
+    if manifest.engram.is_some()
+        && !(0..manifest.graphs.len()).any(|i| manifest.graph_consumes_engram(i))
+    {
+        return Err(PyValueError::new_err(
+            "bound embedding catalog has no consuming graph",
+        ));
+    }
     Ok(())
 }
 
@@ -959,6 +981,118 @@ fn roce_devices(devices: Option<Vec<String>>) -> PyResult<Vec<(String, u32)>> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_graph_contract(
+    name: &str,
+    kind: helios_core::model::contract::GraphOperation,
+    embedding_tables: Vec<u32>,
+    outputs: Vec<helios_core::model::contract::OutputBinding>,
+) -> helios_core::model::contract::GraphContract {
+    helios_core::model::contract::GraphContract {
+        graph: name.into(),
+        kind,
+        inputs: vec![],
+        state: vec![],
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables,
+        pending_token: None,
+        tuned_bindings: vec![],
+        outputs,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_prepared_contract(
+    version: u32,
+    vocabulary: usize,
+    graphs: Vec<helios_core::model::contract::GraphContract>,
+) -> helios_core::model::contract::PreparedContract {
+    use helios_core::model::{
+        VisionCapabilities,
+        contract::{AudioInputCapabilities, CacheContract, FrontendContract, PreparedContract},
+    };
+    PreparedContract {
+        version,
+        vocabulary,
+        input_vocabulary: vocabulary,
+        vision: VisionCapabilities::disabled(),
+        cache: CacheContract {
+            codec_layout: None,
+            page_tokens: 16,
+            regions: vec![],
+            page_tables: vec![],
+        },
+        graphs,
+        frontend: FrontendContract {
+            tools: None,
+            reasoning: None,
+            image_preparation: None,
+            image_layout: None,
+            rejected_tokens: vec![],
+            position_dimensions: 1,
+            assistant_marker: String::new(),
+            message_end_markers: vec![],
+            prefix_boundary: None,
+            image_tokens: None,
+            speech: None,
+            reasoning_effort: None,
+            encode: None,
+            transcription: None,
+        },
+        core_parameters: vec![],
+        iteration_bounds: None,
+        audio_input: AudioInputCapabilities::default(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_py_graph(
+    name: &str,
+    kind: &str,
+    handle: usize,
+    batch_capacity: usize,
+    token_capacity: usize,
+    output_bindings: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "name": name, "kind": kind, "sampling_mode": "general", "handle": handle,
+        "batch_capacity": batch_capacity, "token_capacity": token_capacity,
+        "prefill_capacity": 0, "confidence_width": 0, "estimated_duration_ns": 0,
+        "input_bindings": [
+            {"buffer_name": "frame_index", "host_offset": 0, "nbytes": 4},
+            {"buffer_name": "submission_sequence", "host_offset": 8, "nbytes": 8},
+        ],
+        "output_bindings": output_bindings, "tuned_bindings": [],
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn test_py_manifest<'py>(
+    py: Python<'py>,
+    max_active: usize,
+    extra_buffers: serde_json::Value,
+    graphs: serde_json::Value,
+) -> Bound<'py, PyAny> {
+    let mut buffers = vec![
+        serde_json::json!({"name": "frame_index", "address": 0x10000, "nbytes": 4, "dtype": "int32", "shape": [1], "strides": [1]}),
+        serde_json::json!({"name": "submission_sequence", "address": 0x20000, "nbytes": 8, "dtype": "int64", "shape": [1], "strides": [1]}),
+        serde_json::json!({"name": "completion_records", "address": 0x30000, "nbytes": 2 * max_active * 24 * 8, "dtype": "int64", "shape": [2, max_active, 24], "strides": [max_active * 24, 24, 1]}),
+    ];
+    if let Some(extra) = extra_buffers.as_array() {
+        buffers.extend(extra.iter().cloned());
+    }
+    let payload = serde_json::json!({
+        "abi_version": 6, "completion_token_capacity": 8, "context": 0x1234, "device": 0,
+        "max_active": max_active, "input_frame_bytes": 16, "buffers": buffers, "graphs": graphs,
+        "tuning_graphs": [], "persistent_workers": [],
+    });
+    py.import("json")
+        .unwrap()
+        .call_method1("loads", (payload.to_string(),))
+        .unwrap()
+}
+
+#[cfg(test)]
 mod binding_tests {
     use super::*;
 
@@ -1139,108 +1273,45 @@ mod binding_tests {
 
     #[test]
     fn bind_contract_outputs_populates_audio_output_graphs_for_peer_ranks() {
-        use helios_core::model::contract::{
-            AudioInputCapabilities, CacheContract, FrontendContract, GraphContract, GraphOperation,
-            OutputBinding, OutputKind, PreparedContract,
-        };
-        use helios_core::model::VisionCapabilities;
+        use helios_core::model::contract::{GraphOperation, OutputBinding, OutputKind};
 
         Python::initialize();
         Python::attach(|py| {
             let module = PyModule::new(py, "flare_heliopause").unwrap();
             flare_heliopause(&module).unwrap();
-            let manifest = py
-                .eval(
-                    c"dict(
-                        abi_version=6,
-                        completion_token_capacity=8,
-                        context=0x1234,
-                        device=0,
-                        max_active=4,
-                        input_frame_bytes=16,
-                        buffers=[
-                            dict(name='frame_index', address=0x10000, nbytes=4, dtype='int32', shape=[1], strides=[1]),
-                            dict(name='submission_sequence', address=0x20000, nbytes=8, dtype='int64', shape=[1], strides=[1]),
-                            dict(name='completion_records', address=0x30000, nbytes=2*4*24*8, dtype='int64', shape=[2, 4, 24], strides=[96, 24, 1]),
-                            dict(name='audio_pcm', address=0x40000, nbytes=4*1*64*4, dtype='float32', shape=[4, 1, 64], strides=[64, 64, 1]),
-                        ],
-                        graphs=[
-                            dict(
-                                name='decode',
-                                kind='decode',
-                                sampling_mode='general',
-                                handle=101,
-                                batch_capacity=4,
-                                token_capacity=1,
-                                prefill_capacity=0,
-                                confidence_width=0,
-                                estimated_duration_ns=0,
-                                input_bindings=[
-                                    dict(buffer_name='frame_index', host_offset=0, nbytes=4),
-                                    dict(buffer_name='submission_sequence', host_offset=8, nbytes=8),
-                                ],
-                                output_bindings=[
-                                    dict(buffer_name='audio_pcm', rank_zero_only=True),
-                                ],
-                                tuned_bindings=[],
-                            )
-                        ],
-                        tuning_graphs=[],
-                        persistent_workers=[],
-                    )",
-                    None,
-                    None,
-                )
-                .unwrap();
+            let audio_bufs = serde_json::json!([
+                {"name": "audio_pcm", "address": 0x40000, "nbytes": 4 * 64 * 4, "dtype": "float32", "shape": [4, 1, 64], "strides": [64, 64, 1]},
+            ]);
+            let decode_graph = test_py_graph(
+                "decode",
+                "decode",
+                101,
+                4,
+                1,
+                serde_json::json!([{"buffer_name": "audio_pcm", "rank_zero_only": true}]),
+            );
+            let manifest = test_py_manifest(
+                py,
+                4,
+                audio_bufs.clone(),
+                serde_json::json!([decode_graph]),
+            );
 
-            let contract = PreparedContract {
-                version: 1,
-                vocabulary: 32,
-                input_vocabulary: 32,
-                vision: VisionCapabilities::disabled(),
-                cache: CacheContract {
-                    codec_layout: None,
-                    page_tokens: 16,
-                    regions: vec![],
-                    page_tables: vec![],
-                },
-                graphs: vec![GraphContract {
-                    graph: "decode".into(),
-                    kind: GraphOperation::Decode,
-                    inputs: vec![],
-                    state: vec![],
-                    state_rows_per_request: 1,
-                    draft_cursor: None,
-                    embedding_tables: vec![],
-                    pending_token: None,
-                    tuned_bindings: vec![],
-                    outputs: vec![OutputBinding {
+            let contract = test_prepared_contract(
+                1,
+                32,
+                vec![test_graph_contract(
+                    "decode",
+                    GraphOperation::Decode,
+                    vec![],
+                    vec![OutputBinding {
                         buffer: "audio_pcm".into(),
                         kind: OutputKind::AudioPcmF32,
                         rate_hz: 24_000,
                         default_variant: true,
                     }],
-                }],
-                frontend: FrontendContract {
-                    tools: None,
-                    reasoning: None,
-                    image_preparation: None,
-                    image_layout: None,
-                    rejected_tokens: vec![],
-                    position_dimensions: 1,
-                    assistant_marker: String::new(),
-                    message_end_markers: vec![],
-                    prefix_boundary: None,
-                    image_tokens: None,
-                    speech: None,
-                    reasoning_effort: None,
-                    encode: None,
-                    transcription: None,
-                },
-                core_parameters: vec![],
-                iteration_bounds: None,
-                audio_input: AudioInputCapabilities::default(),
-            };
+                )],
+            );
             let contract_json = serde_json::to_string(&contract).unwrap();
 
             let mut parsed = execution_manifest(&manifest).unwrap();
@@ -1248,6 +1319,100 @@ mod binding_tests {
             bind_contract_outputs(&mut parsed, Some(&contract_json)).unwrap();
             parsed.validate().unwrap();
             assert!(parsed.allows_audio_output_samples(0));
+            assert_eq!(parsed.engram_graphs, None);
+
+            // Omni manifest without an engram binding accepts empty embedding_tables on
+            // DiffusionEncode (keeping legacy fallback None) and rejects non-empty
+            // embedding_tables (including pruned graphs) with absent-resource PyValueError.
+            let omni_manifest = test_py_manifest(
+                py,
+                4,
+                audio_bufs,
+                serde_json::json!([
+                    decode_graph,
+                    test_py_graph("diffusion_encode", "diffusion_encode", 102, 1, 16, serde_json::json!([])),
+                ]),
+            );
+            let mut empty_omni_contract = contract.clone();
+            empty_omni_contract.graphs.push(test_graph_contract(
+                "diffusion_encode",
+                GraphOperation::DiffusionEncode,
+                vec![],
+                vec![],
+            ));
+            let empty_omni_json = serde_json::to_string(&empty_omni_contract).unwrap();
+            let mut empty_omni_parsed = execution_manifest(&omni_manifest).unwrap();
+            bind_contract_outputs(&mut empty_omni_parsed, Some(&empty_omni_json)).unwrap();
+            empty_omni_parsed.validate().unwrap();
+            assert_eq!(empty_omni_parsed.engram_graphs, None);
+
+            let mut omni_contract = contract.clone();
+            omni_contract.graphs.push(test_graph_contract(
+                "diffusion_encode",
+                GraphOperation::DiffusionEncode,
+                vec![0],
+                vec![],
+            ));
+            let omni_json = serde_json::to_string(&omni_contract).unwrap();
+            let mut omni_parsed = execution_manifest(&omni_manifest).unwrap();
+            let absent_err = bind_contract_outputs(&mut omni_parsed, Some(&omni_json)).unwrap_err();
+            assert!(absent_err.is_instance_of::<PyValueError>(py));
+            assert!(
+                absent_err.to_string().contains("absent embedding-table resource"),
+                "unexpected unbound omni bind_contract_outputs error: {absent_err}"
+            );
+
+            let mut pruned_parsed = execution_manifest(&manifest).unwrap();
+            let pruned_err =
+                bind_contract_outputs(&mut pruned_parsed, Some(&omni_json)).unwrap_err();
+            assert!(pruned_err.is_instance_of::<PyValueError>(py));
+            assert!(
+                pruned_err.to_string().contains("absent embedding-table resource"),
+                "unexpected unbound pruned bind_contract_outputs error: {pruned_err}"
+            );
+
+            // Bound Omni manifest binds explicit DiffusionEncode engram_graphs (graph index 1),
+            // and fails closed with PyValueError when the sole declared consumer graph is absent
+            // from manifest.graphs.
+            let mut bound_omni_parsed = execution_manifest(&omni_manifest).unwrap();
+            bound_omni_parsed.engram = Some(helios_core::engram::Binding::fixture(1));
+            bind_contract_outputs(&mut bound_omni_parsed, Some(&omni_json)).unwrap();
+            bound_omni_parsed.validate().unwrap();
+            assert_eq!(bound_omni_parsed.engram_graphs, Some(vec![1]));
+
+            let mut bound_pruned_parsed = execution_manifest(&manifest).unwrap();
+            bound_pruned_parsed.engram = Some(helios_core::engram::Binding::fixture(1));
+            let bound_pruned_err =
+                bind_contract_outputs(&mut bound_pruned_parsed, Some(&omni_json)).unwrap_err();
+            assert!(bound_pruned_err.is_instance_of::<PyValueError>(py));
+            assert!(
+                bound_pruned_err
+                    .to_string()
+                    .contains("bound embedding catalog has no consuming graph"),
+                "unexpected bound pruned bind_contract_outputs error: {bound_pruned_err}"
+            );
+
+            // Invalid embedding_tables contract fails closed with PyValueError.
+            let mut non_consuming = omni_contract.clone();
+            non_consuming.graphs.push(test_graph_contract(
+                "diffusion_denoise",
+                GraphOperation::DiffusionDenoise,
+                vec![0],
+                vec![],
+            ));
+            let mut bad_parsed = execution_manifest(&omni_manifest).unwrap();
+            let nc_err = bind_contract_outputs(
+                &mut bad_parsed,
+                Some(&serde_json::to_string(&non_consuming).unwrap()),
+            )
+            .unwrap_err();
+            assert!(nc_err.is_instance_of::<PyValueError>(py));
+            assert!(
+                nc_err
+                    .to_string()
+                    .contains("embedding_tables belong only to embedding-consuming"),
+                "unexpected non-consuming bind_contract_outputs error: {nc_err}"
+            );
 
             // Invalid contract_json is rejected before socket or CUDA setup on both entry points.
             let owner = py.eval(c"object()", None, None).unwrap();
@@ -1442,6 +1607,7 @@ impl NativeServer {
             .bind_video_outputs(&bootstrap.model.contract)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         manifest.bind_audio_outputs(&bootstrap.model.contract);
+        bootstrap.bind_engram_graphs(&mut manifest);
         let server = match py.detach(|| {
             // SAFETY: The prepared owner retains every captured allocation and
             // handle and relinquishes external mutation during native execution.

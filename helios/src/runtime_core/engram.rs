@@ -11,7 +11,6 @@ use super::{
 use crate::{
     Result,
     engram::{Index, Plane, PlaneSegment, Planes, Table},
-    execution::GraphKind,
 };
 use std::collections::HashSet;
 
@@ -254,11 +253,18 @@ pub(super) fn decode_rank<F: super::payload::Files>(
     core: &Core,
     rank: usize,
     world: usize,
+    explicit_consumers: Option<&std::collections::HashSet<&str>>,
     prefetch: &mut [Option<PrefetchLayout>],
 ) -> Result<Index> {
-    decode_with_locations(value, core, rank, world, prefetch, |span| {
-        Ok((archive.source_index(span)?, archive.source(span)?.1))
-    })
+    decode_with_locations(
+        value,
+        core,
+        rank,
+        world,
+        explicit_consumers,
+        prefetch,
+        |span| Ok((archive.source_index(span)?, archive.source(span)?.1)),
+    )
 }
 
 /// A serving plan needs only the identities and offsets of embedding planes.
@@ -268,6 +274,7 @@ pub(super) fn decode_with_locations(
     core: &Core,
     rank: usize,
     world: usize,
+    explicit_consumers: Option<&std::collections::HashSet<&str>>,
     prefetch: &mut [Option<PrefetchLayout>],
     location: impl Fn(&wire::Span) -> Result<(usize, u64)>,
 ) -> Result<Index> {
@@ -473,7 +480,7 @@ pub(super) fn decode_with_locations(
             let tokens = execution
                 .graphs
                 .iter()
-                .filter(|g| GraphKind::try_from(g.kind.as_str()).is_ok_and(crate::engram::consumes))
+                .filter(|g| crate::engram::graph_consumes(g, explicit_consumers))
                 .map(|g| g.packed_tokens())
                 .max()
                 .filter(|&tokens| tokens > 0)
@@ -570,7 +577,7 @@ pub(super) fn decode_with_locations(
             for graph in execution
                 .graphs
                 .iter()
-                .filter(|g| GraphKind::try_from(g.kind.as_str()).is_ok_and(crate::engram::consumes))
+                .filter(|g| crate::engram::graph_consumes(g, explicit_consumers))
             {
                 let needed_bytes = graph
                     .packed_tokens()
@@ -613,11 +620,11 @@ pub(super) fn decode<F: super::payload::Files>(
     world: usize,
 ) -> Result<Index> {
     let mut prefetch = vec![None; value.tables.len()];
-    decode_rank(value, archive, core, rank, world, &mut prefetch)
+    decode_rank(value, archive, core, rank, world, None, &mut prefetch)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use prost::Message;
 
@@ -709,10 +716,10 @@ mod tests {
         }
     }
 
-    struct StubFiles(super::super::archive::PayloadFile);
+    pub(in crate::runtime_core) struct StubFiles(super::super::archive::PayloadFile);
 
     impl StubFiles {
-        fn new() -> Self {
+        pub(in crate::runtime_core) fn new() -> Self {
             let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
             Self(super::super::archive::PayloadFile::new(
                 std::sync::Arc::new(file),
@@ -737,12 +744,15 @@ mod tests {
         fn resource_reader<'a>(&'a self, _: &Core, _: &str) -> Result<Box<dyn std::io::Read + 'a>> { unimplemented!() }
     }
 
-    fn decode_fixture(world: usize, staged_heads: u64, partitioned: bool, gpu: bool) -> (wire::Engram, Core) {
-        let tokens = 128u64;
-        let rows_per_head = 4u64;
+    pub(in crate::runtime_core) fn xor_modulo_table(
+        layer: u32,
+        rows_per_head: u64,
+        partitioned_world: Option<usize>,
+        gpu: bool,
+    ) -> wire::EngramTable {
         let total_rows = 24 * rows_per_head;
         let mut table = wire::EngramTable {
-            layer: 1,
+            layer,
             rows: total_rows,
             embedding_width: 256,
             scale_block: 32,
@@ -753,15 +763,19 @@ mod tests {
                 primes: vec![rows_per_head; 24],
                 offsets: (0..24u64).map(|i| i * rows_per_head).collect(),
             }),
-            weight_buffer: "engram_1_weights".into(),
-            scale_buffer: "engram_1_scales".into(),
-            hash_buffer: "engram_1_hashes".into(),
-            ready_event: "engram_1_ready".into(),
+            weight_buffer: format!("engram_{layer}_weights"),
+            scale_buffer: format!("engram_{layer}_scales"),
+            hash_buffer: format!("engram_{layer}_hashes"),
+            ready_event: format!("engram_{layer}_ready"),
             encoding: wire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
-            request_buffer: if gpu { "engram_1_requests".into() } else { String::new() },
+            request_buffer: if gpu {
+                format!("engram_{layer}_requests")
+            } else {
+                String::new()
+            },
             ..Default::default()
         };
-        if partitioned {
+        if let Some(world) = partitioned_world {
             let shard_rows = total_rows / world as u64;
             table.shards = (0..world as u32)
                 .map(|rank| wire::EngramTableShard {
@@ -792,15 +806,17 @@ mod tests {
                 ..Default::default()
             });
         }
-        let catalog = wire::Engram {
-            token_map: vec![0, 1, 2, 3],
-            pad_token_id: 2,
-            compressed_vocabulary: 4,
-            tables: vec![table],
-        };
-        let mut buffers = vec![
+        table
+    }
+
+    pub(in crate::runtime_core) fn engram_stage_buffers(
+        layer: u32,
+        tokens: u64,
+        staged_heads: u64,
+    ) -> Vec<wire::Buffer> {
+        vec![
             wire::Buffer {
-                name: "engram_1_weights".into(),
+                name: format!("engram_{layer}_weights"),
                 dtype: "uint8".into(),
                 shape: vec![tokens * staged_heads, 256],
                 strides: vec![256, 1],
@@ -808,7 +824,7 @@ mod tests {
                 reference: None,
             },
             wire::Buffer {
-                name: "engram_1_scales".into(),
+                name: format!("engram_{layer}_scales"),
                 dtype: "uint8".into(),
                 shape: vec![tokens * staged_heads, 8],
                 strides: vec![8, 1],
@@ -816,14 +832,26 @@ mod tests {
                 reference: None,
             },
             wire::Buffer {
-                name: "engram_1_hashes".into(),
+                name: format!("engram_{layer}_hashes"),
                 dtype: "int64".into(),
                 shape: vec![tokens, staged_heads],
                 strides: vec![staged_heads, 1],
                 nbytes: tokens * staged_heads * 8,
                 reference: None,
             },
-        ];
+        ]
+    }
+
+    fn decode_fixture(world: usize, staged_heads: u64, partitioned: bool, gpu: bool) -> (wire::Engram, Core) {
+        let tokens = 128u64;
+        let table = xor_modulo_table(1, 4, partitioned.then_some(world), gpu);
+        let catalog = wire::Engram {
+            token_map: vec![0, 1, 2, 3],
+            pad_token_id: 2,
+            compressed_vocabulary: 4,
+            tables: vec![table],
+        };
+        let mut buffers = engram_stage_buffers(1, tokens, staged_heads);
         let mut allocations = Vec::new();
         if gpu {
             buffers.push(wire::Buffer {
@@ -1062,8 +1090,8 @@ mod tests {
             let (_, b) = make(len, tokens_b);
             catalog.tables[0].shards[1].weights.as_mut().unwrap().offset = 8192;
             let mut prefetch = [None];
-            decode_rank(catalog.clone(), &archive, &a, 0, 4, &mut prefetch).unwrap();
-            decode_rank(catalog, &archive, &b, 1, 4, &mut prefetch)
+            decode_rank(catalog.clone(), &archive, &a, 0, 4, None, &mut prefetch).unwrap();
+            decode_rank(catalog, &archive, &b, 1, 4, None, &mut prefetch)
         };
         let second = pair(770, 64, 64).unwrap();
         assert_eq!(second.tables[0].partition, Some(1));
@@ -1091,8 +1119,8 @@ mod tests {
         let (catalog, compact) = make(100, 64);
         let (_, full) = with_heads(100, 64, 24);
         let mut prefetch = [None];
-        decode_rank(catalog.clone(), &archive, &compact, 0, 4, &mut prefetch).unwrap();
-        let err = decode_rank(catalog, &archive, &full, 1, 4, &mut prefetch).unwrap_err();
+        decode_rank(catalog.clone(), &archive, &compact, 0, 4, None, &mut prefetch).unwrap();
+        let err = decode_rank(catalog, &archive, &full, 1, 4, None, &mut prefetch).unwrap_err();
         assert!(
             err.to_string()
                 .contains("different Engram staged head widths")
@@ -1179,6 +1207,126 @@ mod tests {
         assert!(decode(gpu_cat, &archive, &gpu_core, 0, 4).is_err());
     }
 
+    fn bf16_identity_fixture(
+        width: u32,
+        prefix: &str,
+        tokens: u64,
+        with_prefetch: bool,
+        graphs: Vec<wire::ExecutionGraph>,
+    ) -> (wire::Engram, Core) {
+        let rows = 64u64;
+        let row_bytes = width as u64 * 2;
+        let table = wire::EngramTable {
+            layer: 0,
+            rows,
+            embedding_width: width,
+            scale_block: 0,
+            weights: Some(wire::Span {
+                offset: 0,
+                nbytes: rows * row_bytes,
+                ..Default::default()
+            }),
+            scales: None,
+            hash: Some(wire::EngramHash {
+                method: wire::engram_hash::Method::Identity as i32,
+                ..Default::default()
+            }),
+            weight_buffer: format!("{prefix}_weights"),
+            scale_buffer: String::new(),
+            hash_buffer: format!("{prefix}_hashes"),
+            request_buffer: format!("{prefix}_requests"),
+            prefetch_buffer: if with_prefetch {
+                format!("{prefix}_prefetch")
+            } else {
+                String::new()
+            },
+            ready_event: format!("{prefix}_ready"),
+            encoding: wire::engram_table::Encoding::Bf16 as i32,
+            global_scale: 0.0,
+            ..Default::default()
+        };
+        let catalog = wire::Engram {
+            token_map: vec![],
+            pad_token_id: 0,
+            compressed_vocabulary: rows as u32,
+            tables: vec![table],
+        };
+        let mut allocations = Vec::new();
+        let mut buffers = vec![
+            wire::Buffer {
+                name: format!("{prefix}_hashes"),
+                dtype: "int64".into(),
+                shape: vec![tokens, 1],
+                strides: vec![1, 1],
+                nbytes: tokens * 8,
+                reference: None,
+            },
+            wire::Buffer {
+                name: format!("{prefix}_weights"),
+                dtype: "uint8".into(),
+                shape: vec![tokens, row_bytes],
+                strides: vec![row_bytes, 1],
+                nbytes: tokens * row_bytes,
+                reference: None,
+            },
+        ];
+        let mut add_mailbox = |alloc_name: &str, suffix: &str, len: u64| {
+            allocations.push(super::super::format::Allocation {
+                name: alloc_name.into(),
+                nbytes: (len * 8) as usize,
+                alignment: 4096,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: None,
+                memory: Memory::MappedHost,
+                sizing: None,
+            });
+            buffers.push(wire::Buffer {
+                name: format!("{prefix}_{suffix}"),
+                dtype: "int64".into(),
+                shape: vec![len],
+                strides: vec![1],
+                nbytes: len * 8,
+                reference: Some(wire::Reference {
+                    allocation: alloc_name.into(),
+                    offset: 0,
+                }),
+            });
+        };
+        add_mailbox("requests_alloc", "requests", tokens + 1);
+        if with_prefetch {
+            add_mailbox("prefetch_alloc", "prefetch", tokens + 2);
+        }
+        let core = Core {
+            resources: Default::default(),
+            architecture: [12, 0],
+            allocations,
+            strided_initializers: vec![],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: Some(wire::Execution {
+                grammar_delivery: None,
+                abi_version: 1,
+                completion_token_capacity: 8,
+                max_active: 1,
+                input_frame_bytes: 64,
+                buffers,
+                graphs,
+                tuning_graphs: vec![],
+                persistent_workers: vec![],
+                async_transfers: vec![],
+            }),
+            context: Default::default(),
+            events: vec![format!("{prefix}_ready")],
+            external_extents: vec![],
+        };
+        (catalog, core)
+    }
+
     #[test]
     fn bf16_identity_single_plane_decodes_and_enforces_strict_contract() {
         let archive = StubFiles::new();
@@ -1186,134 +1334,20 @@ mod tests {
         let width = 8960u32;
         let row_bytes = width as u64 * 2;
         let make = || {
-            let table = wire::EngramTable {
-                layer: 0,
-                rows,
-                embedding_width: width,
-                scale_block: 0,
-                weights: Some(wire::Span {
-                    offset: 0,
-                    nbytes: rows * row_bytes,
+            bf16_identity_fixture(
+                width,
+                "ple",
+                128,
+                true,
+                vec![wire::ExecutionGraph {
+                    name: "prefill128".into(),
+                    kind: "prefill".into(),
+                    batch_capacity: 1,
+                    token_capacity: 128,
+                    packed_token_capacity: 128,
                     ..Default::default()
-                }),
-                scales: None,
-                hash: Some(wire::EngramHash {
-                    method: wire::engram_hash::Method::Identity as i32,
-                    ..Default::default()
-                }),
-                weight_buffer: "ple_weights".into(),
-                scale_buffer: String::new(),
-                hash_buffer: "ple_hashes".into(),
-                request_buffer: "ple_requests".into(),
-                prefetch_buffer: "ple_prefetch".into(),
-                ready_event: "ple_ready".into(),
-                encoding: wire::engram_table::Encoding::Bf16 as i32,
-                global_scale: 0.0,
-                ..Default::default()
-            };
-            let catalog = wire::Engram {
-                token_map: vec![],
-                pad_token_id: 0,
-                compressed_vocabulary: rows as u32,
-                tables: vec![table],
-            };
-            let core = Core {
-                resources: Default::default(),
-                architecture: [12, 0],
-                allocations: vec![
-                    super::super::format::Allocation {
-                        name: "requests_alloc".into(),
-                        nbytes: (128 + 1) * 8,
-                        alignment: 4096,
-                        file: None,
-                        data_spans: vec![],
-                        sources: vec![],
-                        relocations: vec![],
-                        address: None,
-                        memory: Memory::MappedHost,
-                        sizing: None,
-                    },
-                    super::super::format::Allocation {
-                        name: "prefetch_alloc".into(),
-                        nbytes: (128 + 2) * 8,
-                        alignment: 4096,
-                        file: None,
-                        data_spans: vec![],
-                        sources: vec![],
-                        relocations: vec![],
-                        address: None,
-                        memory: Memory::MappedHost,
-                        sizing: None,
-                    },
-                ],
-                strided_initializers: vec![],
-                modules: vec![],
-                functions: vec![],
-                graphs: vec![],
-                reservations: vec![],
-                execution: Some(wire::Execution {
-                    grammar_delivery: None,
-                    abi_version: 1,
-                    completion_token_capacity: 8,
-                    max_active: 1,
-                    input_frame_bytes: 64,
-                    buffers: vec![
-                        wire::Buffer {
-                            name: "ple_hashes".into(),
-                            dtype: "int64".into(),
-                            shape: vec![128, 1],
-                            strides: vec![1, 1],
-                            nbytes: 128 * 8,
-                            reference: None,
-                        },
-                        wire::Buffer {
-                            name: "ple_weights".into(),
-                            dtype: "uint8".into(),
-                            shape: vec![128, row_bytes],
-                            strides: vec![row_bytes, 1],
-                            nbytes: 128 * row_bytes,
-                            reference: None,
-                        },
-                        wire::Buffer {
-                            name: "ple_requests".into(),
-                            dtype: "int64".into(),
-                            shape: vec![129],
-                            strides: vec![1],
-                            nbytes: 129 * 8,
-                            reference: Some(wire::Reference {
-                                allocation: "requests_alloc".into(),
-                                offset: 0,
-                            }),
-                        },
-                        wire::Buffer {
-                            name: "ple_prefetch".into(),
-                            dtype: "int64".into(),
-                            shape: vec![130],
-                            strides: vec![1],
-                            nbytes: 130 * 8,
-                            reference: Some(wire::Reference {
-                                allocation: "prefetch_alloc".into(),
-                                offset: 0,
-                            }),
-                        },
-                    ],
-                    graphs: vec![wire::ExecutionGraph {
-                        name: "prefill128".into(),
-                        kind: "prefill".into(),
-                        batch_capacity: 1,
-                        token_capacity: 128,
-                        packed_token_capacity: 128,
-                        ..Default::default()
-                    }],
-                    tuning_graphs: vec![],
-                    persistent_workers: vec![],
-                    async_transfers: vec![],
-                }),
-                context: Default::default(),
-                events: vec!["ple_ready".into()],
-                external_extents: vec![],
-            };
-            (catalog, core)
+                }],
+            )
         };
 
         let (catalog, core) = make();
@@ -2040,5 +2074,150 @@ mod tests {
         )
         .unwrap_err();
         assert!(missing_err.to_string().contains("hash input binding"));
+    }
+
+    #[test]
+    fn diffusion_and_omni_cores_decode_embedding_tables_per_graph() {
+        let archive = StubFiles::new();
+        let width = 2560u32;
+        let row_bytes = width as u64 * 2;
+        let encode_tokens = 128u64;
+        let diffusion_graphs = || {
+            vec![
+                wire::ExecutionGraph {
+                    name: "diffusion_encode_128".into(),
+                    kind: "diffusion_encode".into(),
+                    batch_capacity: 1,
+                    token_capacity: encode_tokens,
+                    packed_token_capacity: 0,
+                    ..Default::default()
+                },
+                wire::ExecutionGraph {
+                    name: "diffusion_denoise_256".into(),
+                    kind: "diffusion_denoise".into(),
+                    batch_capacity: 1,
+                    token_capacity: 256,
+                    packed_token_capacity: 0,
+                    ..Default::default()
+                },
+                wire::ExecutionGraph {
+                    name: "diffusion_decode_256".into(),
+                    kind: "diffusion_decode".into(),
+                    batch_capacity: 1,
+                    token_capacity: 256,
+                    packed_token_capacity: 0,
+                    ..Default::default()
+                },
+            ]
+        };
+        let encode_only = std::collections::HashSet::from(["diffusion_encode_128"]);
+
+        let make_diffusion = || {
+            bf16_identity_fixture(width, "embed", encode_tokens, false, diffusion_graphs())
+        };
+
+        let decode_for = |cat: wire::Engram, core: &Core, consumers: Option<&HashSet<&str>>| {
+            let mut prefetch = vec![None; cat.tables.len()];
+            decode_rank(cat, &archive, core, 0, 1, consumers, &mut prefetch)
+        };
+
+        // Diffusion-only core with explicit DiffusionEncode consumer decodes and ignores wider denoise/decode.
+        let (catalog, core) = make_diffusion();
+        let decoded = decode_for(catalog.clone(), &core, Some(&encode_only)).unwrap();
+        assert_eq!(decoded.tables.len(), 1);
+        assert_eq!(decoded.tables[0].heads, 1);
+        assert_eq!(decoded.tables[0].planes.weights.row_bytes, row_bytes as usize);
+        let (tokens, staging_bytes) = super::super::model::embedding_geometry(
+            &[(decoded, vec![0])],
+            &[core],
+            Some(&encode_only),
+        )
+        .unwrap();
+        assert_eq!(tokens, vec![encode_tokens as usize]);
+        assert_eq!(staging_bytes, 2 * (encode_tokens * row_bytes + 4));
+
+        // Legacy fallback (explicit_consumers = None) never silently opts DiffusionEncode in.
+        let (catalog, core) = make_diffusion();
+        let err = decode(catalog, &archive, &core, 0, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lacks consumers"), "unexpected error: {err}");
+
+        // Without DiffusionEncode, denoise and decode alone cannot satisfy the Engram catalog.
+        let (catalog, mut no_encode) = make_diffusion();
+        no_encode
+            .execution
+            .as_mut()
+            .unwrap()
+            .graphs
+            .retain(|g| g.kind != "diffusion_encode");
+        let err = decode_for(catalog, &no_encode, Some(&encode_only))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lacks consumers"), "unexpected error: {err}");
+
+        // Adding a wider participating DiffusionEncode graph rejects buffers sized only for 128 tokens.
+        let (catalog, mut wider_encode) = make_diffusion();
+        wider_encode
+            .execution
+            .as_mut()
+            .unwrap()
+            .graphs
+            .push(wire::ExecutionGraph {
+                name: "diffusion_encode_256".into(),
+                kind: "diffusion_encode".into(),
+                batch_capacity: 1,
+                token_capacity: 256,
+                packed_token_capacity: 0,
+                ..Default::default()
+            });
+        let both_encodes =
+            std::collections::HashSet::from(["diffusion_encode_128", "diffusion_encode_256"]);
+        assert!(decode_for(catalog, &wider_encode, Some(&both_encodes)).is_err());
+
+        // Legacy text-Engram Omni (explicit = None, host-hash XorModulo mode): Prefill(128) has
+        // hash binding, while wider DiffusionEncode(256) has no hash binding; decode and sizing
+        // ignore DiffusionEncode.
+        let (omni_cat, mut omni_core) = decode_fixture(1, 24, false, false);
+        omni_core
+            .execution
+            .as_mut()
+            .unwrap()
+            .graphs
+            .push(wire::ExecutionGraph {
+                name: "diffusion_encode_256".into(),
+                kind: "diffusion_encode".into(),
+                batch_capacity: 1,
+                token_capacity: 256,
+                packed_token_capacity: 0,
+                ..Default::default()
+            });
+        let legacy_decoded = decode(omni_cat, &archive, &omni_core, 0, 1).unwrap();
+        let (legacy_tokens, _) =
+            super::super::model::embedding_geometry(&[(legacy_decoded, vec![0])], &[omni_core], None)
+                .unwrap();
+        assert_eq!(legacy_tokens, vec![128]);
+
+        // DiffusionEncode-Engram Omni (explicit = {diffusion_encode_128}): wider text Prefill(256)
+        // is ignored; decode and sizing stay bound to DiffusionEncode(128).
+        let mut diff_omni_graphs = diffusion_graphs();
+        diff_omni_graphs.push(wire::ExecutionGraph {
+            name: "prefill_256".into(),
+            kind: "prefill".into(),
+            batch_capacity: 1,
+            token_capacity: 256,
+            packed_token_capacity: 256,
+            ..Default::default()
+        });
+        let (diff_omni_cat, diff_omni_core) =
+            bf16_identity_fixture(width, "embed", encode_tokens, false, diff_omni_graphs);
+        let diff_decoded = decode_for(diff_omni_cat, &diff_omni_core, Some(&encode_only)).unwrap();
+        let (diff_tokens, _) = super::super::model::embedding_geometry(
+            &[(diff_decoded, vec![0])],
+            &[diff_omni_core],
+            Some(&encode_only),
+        )
+        .unwrap();
+        assert_eq!(diff_tokens, vec![encode_tokens as usize]);
     }
 }

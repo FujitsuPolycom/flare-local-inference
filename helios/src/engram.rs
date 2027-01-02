@@ -2774,7 +2774,7 @@ impl PreparedReaders {
 }
 
 impl Shared {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-tools"))]
     pub(crate) fn layout_fixture(index: Index, ranks: usize) -> Arc<Self> {
         Arc::new(Self {
             index: Arc::new(index),
@@ -2790,6 +2790,37 @@ impl Shared {
             #[cfg(target_os = "linux")]
             has_disk_tables: false,
         })
+    }
+
+    #[cfg(any(test, feature = "test-tools"))]
+    pub(crate) fn binding_fixture(table_count: usize) -> Binding {
+        Binding {
+            shared: Self::layout_fixture(
+                Index {
+                    tables: (0..table_count)
+                        .map(|layer| Table {
+                            layer: layer as u32,
+                            planes: Planes {
+                                weights: Plane::single(0, 0, 256, 16),
+                                scales: None,
+                            },
+                            partition: None,
+                            heads: 1,
+                            per_rank: false,
+                            weights: format!("emb_{layer}_weights"),
+                            scales: None,
+                            hashes: format!("emb_{layer}_hashes"),
+                            event: format!("emb_{layer}_ready"),
+                            request: Some(format!("emb_{layer}_requests")),
+                            prefetch: None,
+                        })
+                        .collect(),
+                },
+                1,
+            ),
+            rank: 0,
+            events: (0..table_count).map(|i| i + 1).collect(),
+        }
     }
 
     #[cfg(test)]
@@ -3432,6 +3463,15 @@ pub struct Binding {
     pub(crate) events: Vec<usize>,
 }
 impl Binding {
+    #[cfg(any(test, feature = "test-tools"))]
+    pub fn fixture(table_count: usize) -> Self {
+        Shared::binding_fixture(table_count)
+    }
+
+    pub fn table_count(&self) -> usize {
+        self.shared.index.tables.len()
+    }
+
     #[cfg_attr(
         not(all(feature = "runtime-core", feature = "server", target_os = "linux")),
         allow(dead_code)
@@ -3763,16 +3803,61 @@ pub(crate) fn local_stats<'a>(
     stores
 }
 
-pub(crate) fn consumes(kind: GraphKind) -> bool {
-    matches!(
-        kind,
-        GraphKind::Prefill
-            | GraphKind::TerminalPrefill
-            | GraphKind::ScoredPrefill
-            | GraphKind::Decode
-            | GraphKind::Speculative
-            | GraphKind::Mixed
-    )
+/// Autoregressive text-forward graph kinds that participate in Engram delivery when a
+/// legacy core or unbound manifest leaves per-graph `embedding_tables` empty. Never
+/// includes `DiffusionEncode`, which must opt in explicitly via `GraphContract.embedding_tables`.
+pub(crate) const fn consumes_legacy_text(kind: GraphKind) -> bool {
+    crate::model::contract::GraphOperation::from_graph_kind(kind).consumes_legacy_text()
+}
+
+/// Graph kinds permitted to declare non-empty `GraphContract.embedding_tables`.
+pub(crate) const fn allows_embedding_tables(kind: GraphKind) -> bool {
+    crate::model::contract::GraphOperation::from_graph_kind(kind).allows_embedding_tables()
+}
+
+/// Per-graph Engram participation predicate shared across core loading, memory planning,
+/// and staging paths.
+///
+/// When `explicit_consumers` is `Some(set)` (at least one graph in the contract declares
+/// non-empty `embedding_tables`), only graphs named in `set` participate. When `None`
+/// (legacy cores whose contracts omit per-graph `embedding_tables`), only legacy
+/// text-forward graphs ([`consumes_legacy_text`]) participate—never `DiffusionEncode`.
+#[cfg(feature = "runtime-core")]
+pub(crate) fn graph_consumes(
+    graph: &crate::runtime_core::wire::ExecutionGraph,
+    explicit_consumers: Option<&std::collections::HashSet<&str>>,
+) -> bool {
+    GraphKind::try_from(graph.kind.as_str()).is_ok_and(|kind| match explicit_consumers {
+        Some(consumers) => allows_embedding_tables(kind) && consumers.contains(graph.name.as_str()),
+        None => consumes_legacy_text(kind),
+    })
+}
+
+fn collect_explicit_consumers<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a [u32])>,
+) -> Option<std::collections::HashSet<&'a str>> {
+    let consumers: std::collections::HashSet<&'a str> = entries
+        .into_iter()
+        .filter_map(|(name, tables)| (!tables.is_empty()).then_some(name))
+        .collect();
+    (!consumers.is_empty()).then_some(consumers)
+}
+
+/// Collect graph names declaring non-empty `embedding_tables` in a `PreparedContract`,
+/// returning `None` when every graph leaves `embedding_tables` empty (legacy fallback).
+pub(crate) fn explicit_contract_consumers(
+    contract: &crate::model::PreparedContract,
+) -> Option<std::collections::HashSet<&str>> {
+    collect_explicit_consumers(contract.graphs.iter().map(|g| (g.graph.as_str(), g.embedding_tables.as_slice())))
+}
+
+/// Collect graph names declaring non-empty `embedding_tables` in protobuf `GraphContract`
+/// metadata, returning `None` when every graph leaves `embedding_tables` empty.
+#[cfg(feature = "runtime-core")]
+pub(crate) fn explicit_wire_consumers(
+    graphs: &[crate::runtime_core::wire::GraphContract],
+) -> Option<std::collections::HashSet<&str>> {
+    collect_explicit_consumers(graphs.iter().map(|g| (g.graph.as_str(), g.embedding_tables.as_slice())))
 }
 
 #[cfg(test)]

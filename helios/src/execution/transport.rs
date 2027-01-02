@@ -1158,13 +1158,12 @@ struct ReadinessReadbackPlan {
 
 impl ReadinessReadbackPlan {
     fn for_graph(
-        graph_kind: GraphKind,
+        consumes_engram: bool,
         graph_grammar_delivery: bool,
         engram_tables: usize,
         has_manifest_grammar_delivery: bool,
         manifest_grammar_interval: Option<usize>,
     ) -> Self {
-        let consumes_engram = crate::engram::consumes(graph_kind);
         let active_engram_tables = if consumes_engram { engram_tables } else { 0 };
         let legacy_engram =
             consumes_engram && engram_tables == 0 && !has_manifest_grammar_delivery;
@@ -2470,8 +2469,7 @@ impl GraphExecutor {
         if !self.can_submit(must_be_empty) {
             return Ok(None);
         }
-        let kind = self.manifest.graphs[graph].kind;
-        if crate::engram::consumes(kind) {
+        if self.manifest.graph_consumes_engram(graph) {
             if let Some(engram) = self.resources.as_ref().and_then(|resources| resources.engram.as_ref()) {
                 engram.validate(fence.0, self.manifest.graphs[graph].packed_tokens(), uploads)?;
             }
@@ -2583,7 +2581,8 @@ impl GraphExecutor {
                 "submission sequence exhausted",
             ));
         }
-        if crate::engram::consumes(graph.kind) {
+        let graph_consumes_engram = self.manifest.graph_consumes_engram(graph_index);
+        if graph_consumes_engram {
             if let Some(engram) = &resources.engram {
                 engram.validate(self.next_sequence, graph.packed_tokens(), uploads)?;
             }
@@ -2655,7 +2654,7 @@ impl GraphExecutor {
                 })?;
             }
             resources.model.record(&frame.started)?;
-            if crate::engram::consumes(graph.kind) {
+            if graph_consumes_engram {
                 if let Some(engram) = &resources.engram {
                     engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
                 }
@@ -2871,7 +2870,7 @@ impl GraphExecutor {
         };
         let frame = &mut resources.frames[frame_idx];
         let pending = frame.pending.take().unwrap();
-        if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {
+        if self.manifest.graph_consumes_engram(pending.graph_index) {
             if let Some(engram) = &resources.engram {
                 if let Err(error) = engram.finish(pending.fence.0) {
                     self.poison = Some(error.clone());
@@ -2952,8 +2951,7 @@ impl GraphExecutor {
             self.last_completion_at = Some(Instant::now());
             *slot = update_duration_estimate(*slot, elapsed_ns);
         }
-        let graph_desc = &self.manifest.graphs[pending.graph_index];
-        let readiness_plan = Self::readiness_plan(&self.manifest, graph_desc);
+        let readiness_plan = Self::readiness_plan(&self.manifest, pending.graph_index);
         // SAFETY: The frame's transfer event completed before decoding its retained readback.
         let readiness_bytes = frame
             .readiness
@@ -3047,11 +3045,12 @@ impl GraphExecutor {
 
     fn readiness_plan(
         manifest: &ExecutionManifest,
-        graph: &GraphDescriptor,
+        graph_index: usize,
     ) -> ReadinessReadbackPlan {
+        let graph = &manifest.graphs[graph_index];
         let engram_tables = manifest.engram.as_ref().map_or(0, |b| b.events.len());
         ReadinessReadbackPlan::for_graph(
-            graph.kind,
+            manifest.graph_consumes_engram(graph_index),
             graph.grammar_delivery,
             engram_tables,
             manifest.grammar_delivery.is_some(),
@@ -3347,7 +3346,7 @@ fn enqueue_frame_readback(
                     queue_readback(readback, buffer.address + index * buffer.nbytes / 2, buffer.nbytes / 2)?;
                 }
             }
-            let readiness_plan = GraphExecutor::readiness_plan(manifest, graph);
+            let readiness_plan = GraphExecutor::readiness_plan(manifest, pending.graph_index);
             if readiness_plan.downloads_readiness() {
                 if let Some(readback) = &frame.readiness {
                     let buffer = manifest.buffer("readiness_timestamps")?;
@@ -5183,7 +5182,7 @@ mod confidence_tests {
     #[test]
     fn non_grammar_mixed_graph_skips_readiness_decode_when_core_has_grammar_interval_without_engram() {
         let plan = ReadinessReadbackPlan::for_graph(
-            GraphKind::Mixed,
+            true,
             false,
             0,
             true,
@@ -5204,7 +5203,7 @@ mod confidence_tests {
 
         // Participating grammar_delivery graph decodes only grammar_wait_ns (no empty ReadinessIntervals).
         let active = ReadinessReadbackPlan::for_graph(
-            GraphKind::Speculative,
+            true,
             true,
             0,
             true,
@@ -5216,6 +5215,55 @@ mod confidence_tests {
             .flat_map(u64::to_ne_bytes)
             .collect();
         assert_eq!(active.decode(Some(&valid), 1_000).unwrap(), (None, Some(35)));
+    }
+
+    #[test]
+    fn readiness_readback_plan_tracks_engram_per_graph_across_diffusion_and_omni() {
+        let mut manifest = crate::execution::tests::omni_manifest();
+        manifest.engram = Some(crate::engram::Shared::binding_fixture(1));
+
+        let valid: Vec<u8> = [100u64, 140, 155]
+            .into_iter()
+            .flat_map(u64::to_ne_bytes)
+            .collect();
+        let zeroed = [0u8; 24];
+
+        // Legacy text-Engram Omni (engram_graphs = None): Prefill decodes readiness, while
+        // DiffusionEncode skips readback so unwritten timestamps cannot poison the executor.
+        let legacy_prefill = GraphExecutor::readiness_plan(&manifest, 0);
+        assert!(legacy_prefill.downloads_readiness());
+        assert_eq!(legacy_prefill.decode(Some(&valid), 1_000).unwrap().0.unwrap().wait_ns(), 40);
+        let legacy_encode = GraphExecutor::readiness_plan(&manifest, 1);
+        assert!(!legacy_encode.downloads_readiness());
+        assert_eq!(legacy_encode.decode(Some(&zeroed), 1_000).unwrap(), (None, None));
+
+        // Explicit DiffusionEncode-Engram Omni: only DiffusionEncode downloads and decodes.
+        manifest.engram_graphs = Some(vec![1]);
+        let encode_plan = GraphExecutor::readiness_plan(&manifest, 1);
+        assert!(encode_plan.downloads_readiness());
+        assert_eq!(encode_plan.decode(Some(&valid), 1_000).unwrap(), (
+            Some(ReadinessIntervals::decode(&valid).unwrap()),
+            None,
+        ));
+        for non_consumer in [0, 2, 3] {
+            let plan = GraphExecutor::readiness_plan(&manifest, non_consumer);
+            assert!(!plan.downloads_readiness(), "graph {non_consumer} must skip readiness readback");
+            assert_eq!(plan.decode(Some(&zeroed), 1_000).unwrap(), (None, None));
+        }
+
+        // Without manifest.engram, unbound manifests (engram_graphs = None or Some(vec![]))
+        // must not activate readiness readback on DiffusionEncode.
+        manifest.engram = None;
+        manifest.engram_graphs = None;
+        let plain_encode = GraphExecutor::readiness_plan(&manifest, 1);
+        assert!(!plain_encode.downloads_readiness());
+        assert_eq!(plain_encode.decode(Some(&zeroed), 1_000).unwrap(), (None, None));
+        manifest.engram_graphs = Some(vec![]);
+        for idx in 0..manifest.graphs.len() {
+            let plan = GraphExecutor::readiness_plan(&manifest, idx);
+            assert!(!plan.downloads_readiness());
+            assert_eq!(plan.decode(Some(&zeroed), 1_000).unwrap(), (None, None));
+        }
     }
 
     #[test]
@@ -5433,7 +5481,7 @@ mod confidence_tests {
                     rank_zero_only: true,
                 }],
             }],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(), engram_graphs: None,
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
@@ -5763,6 +5811,7 @@ mod confidence_tests {
             video_outputs: Vec::new(),
             audio_output_graphs: Vec::new(),
             stream_priority: Default::default(),
+            engram_graphs: None,
             tuning_graphs: vec![TuningGraphDescriptor {
                 name: "startup_tune".into(),
                 handle: tuning_executable as usize,
@@ -6339,6 +6388,7 @@ mod confidence_tests {
             }],
             audio_output_graphs: Vec::new(),
             stream_priority: Default::default(),
+            engram_graphs: None,
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,

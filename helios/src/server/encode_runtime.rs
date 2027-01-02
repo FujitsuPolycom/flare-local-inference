@@ -3149,6 +3149,7 @@ pub(crate) mod tests {
             video_outputs: vec![],
             audio_output_graphs: vec![],
             stream_priority: Default::default(),
+            engram_graphs: None,
             cache: None,
             engram: None,
             grammar_delivery: None,
