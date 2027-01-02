@@ -34,6 +34,7 @@ struct BoundGraph {
     tokens: usize,
     packed_tokens: usize,
     prefill: usize,
+    prompt_conditioning: crate::scheduler::MixedPromptConditioning,
 }
 
 pub struct BoundContract {
@@ -54,6 +55,7 @@ pub struct Inputs {
 impl Inputs {
     pub fn new(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<Self> {
         config.contract.validate(manifest)?;
+        let required_vision_bits = crate::model::required_prefill_vision_bits(config, manifest)?;
         let graphs = manifest
             .graphs
             .iter()
@@ -340,6 +342,10 @@ impl Inputs {
                     tokens: graph.token_capacity,
                     packed_tokens: graph.packed_token_capacity,
                     prefill: graph.prefill_capacity,
+                    prompt_conditioning: crate::model::graph_prompt_conditioning(
+                        semantics,
+                        required_vision_bits,
+                    ),
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -661,6 +667,37 @@ impl Inputs {
             }
             if total_tokens > graph.packed_tokens {
                 return Err("packed prefill lanes exceed packed token capacity".into());
+            }
+        } else {
+            for (row, lane) in frame.step.lanes.iter().enumerate() {
+                if !frame.step.lane_kind(row).is_prefill() {
+                    continue;
+                }
+                let live = frame.scheduler.request(lane.request)?;
+                let has_vision_tokens = frame
+                    .admissions
+                    .get(lane.request.slot as usize)
+                    .and_then(|entry| entry.as_ref())
+                    .and_then(|admission| {
+                        let start = usize::try_from(lane.start_position).ok()?;
+                        let end = start.checked_add(lane.tokens)?;
+                        admission.data.vision_token_indices.get(start..end)
+                    })
+                    .is_some_and(|indices| indices.iter().any(|&index| index >= 0));
+                if (live.image_slot.is_some() || has_vision_tokens)
+                    && !graph.prompt_conditioning.vision
+                {
+                    return Err(
+                        "graph does not bind declared vision conditioning inputs for an image-conditioned prefill lane"
+                            .into(),
+                    );
+                }
+                if live.audio_slot.is_some() && !graph.prompt_conditioning.audio {
+                    return Err(
+                        "graph does not bind declared audio conditioning inputs for an audio-conditioned prefill lane"
+                            .into(),
+                    );
+                }
             }
         }
         self.staging.clear();

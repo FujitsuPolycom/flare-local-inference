@@ -1828,6 +1828,23 @@ def main():
             )
             check_mutations(
                 cargo,
+                ROOT / "helios/src/model/packing.rs",
+                "model::tests::pack_inputs_fails_closed_when_mixed_or_prefill_graph_omits_declared_conditioning",
+                [
+                    ("mixed/prefill vision conditioning guard bypass",
+                     "                if (live.image_slot.is_some() || has_vision_tokens)\n"
+                     "                    && !graph.prompt_conditioning.vision\n"
+                     "                {",
+                     "                if false {",
+                     "text-only Mixed graph must reject image-conditioned prompt lane"),
+                    ("mixed/prefill audio conditioning guard bypass",
+                     "                if live.audio_slot.is_some() && !graph.prompt_conditioning.audio {",
+                     "                if false {",
+                     "Mixed graph without AudioFeatureSlot must reject audio-conditioned prompt lane"),
+                ],
+            )
+            check_mutations(
+                cargo,
                 ROOT / "helios/src/scheduler.rs",
                 "scheduler::policy_tests::audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion",
                 [
