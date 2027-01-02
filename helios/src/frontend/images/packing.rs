@@ -34,6 +34,13 @@ pub(crate) fn pixel_row_width(
         square_merge_side(vision.patches_per_feature)?;
         return Ok(vision.single_frame_patch_features());
     }
+    if kind == ImageLayoutKind::RowNewline {
+        square_merge_side(vision.patches_per_feature)?;
+        if vision.patch_features == 0 {
+            return Err("row-newline image layout requires nonzero vision.patch_features".into());
+        }
+        return Ok(vision.patch_features);
+    }
     let prep = match kind {
         ImageLayoutKind::Qwen => ImagePreparationKind::Qwen,
         ImageLayoutKind::Mimo => ImagePreparationKind::Mimo,
@@ -46,7 +53,8 @@ pub(crate) fn pixel_row_width(
         ImageLayoutKind::ClassToken => ImagePreparationKind::PaddedGrid,
         ImageLayoutKind::Bracketed
         | ImageLayoutKind::RowBroken
-        | ImageLayoutKind::SlicedCanvas => unreachable!(),
+        | ImageLayoutKind::SlicedCanvas
+        | ImageLayoutKind::RowNewline => unreachable!(),
     };
     Ok(super::fixed_patch_features(prep).expect("every non-Bracketed layout has fixed width"))
 }
@@ -80,7 +88,8 @@ pub(crate) fn tensor_layout(
             | ImageLayoutKind::Radio
             | ImageLayoutKind::ClassToken
             | ImageLayoutKind::RowBroken
-            | ImageLayoutKind::SlicedCanvas,
+            | ImageLayoutKind::SlicedCanvas
+            | ImageLayoutKind::RowNewline,
             "vision_num_features",
         ) => (Int32, 1),
         (
@@ -88,7 +97,8 @@ pub(crate) fn tensor_layout(
             | ImageLayoutKind::Moonvit
             | ImageLayoutKind::Step
             | ImageLayoutKind::Radio
-            | ImageLayoutKind::ClassToken,
+            | ImageLayoutKind::ClassToken
+            | ImageLayoutKind::RowNewline,
             "vision_interpolation_indices",
         ) => (Int64, patches * 4),
         (
@@ -96,14 +106,19 @@ pub(crate) fn tensor_layout(
             | ImageLayoutKind::Moonvit
             | ImageLayoutKind::Step
             | ImageLayoutKind::Radio
-            | ImageLayoutKind::ClassToken,
+            | ImageLayoutKind::ClassToken
+            | ImageLayoutKind::RowNewline,
             "vision_interpolation_weights",
         ) => (Float32, patches * 4),
         (ImageLayoutKind::Mimo, "vision_column_indices" | "vision_row_indices") => {
             (Int32, patches / 4)
         }
         (
-            ImageLayoutKind::Deepseek | ImageLayoutKind::DeepseekRowMajor | ImageLayoutKind::Moonvit | ImageLayoutKind::Radio,
+            ImageLayoutKind::Deepseek
+            | ImageLayoutKind::DeepseekRowMajor
+            | ImageLayoutKind::Moonvit
+            | ImageLayoutKind::Radio
+            | ImageLayoutKind::RowNewline,
             "vision_merge_indices",
         ) => (Int32, patches),
         (ImageLayoutKind::Step, "vision_downsample1_indices") => (Int32, patches / 4 * 9),
@@ -132,7 +147,9 @@ pub(crate) fn prepare(
         ImageLayoutKind::Qwen | ImageLayoutKind::Glm => merged_grid(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::Mimo => mimo(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::Deepseek | ImageLayoutKind::DeepseekRowMajor => deepseek(config, handle, images, image, destination_feature_offset),
-        ImageLayoutKind::Moonvit | ImageLayoutKind::Radio => spatial_merge(config, handle, images, image, destination_feature_offset),
+        ImageLayoutKind::Moonvit | ImageLayoutKind::Radio | ImageLayoutKind::RowNewline => {
+            spatial_merge(config, handle, images, image, destination_feature_offset)
+        }
         ImageLayoutKind::Step => step(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::ClassToken => class_token(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::RowBroken => row_broken(config, handle, images, image, destination_feature_offset),
@@ -154,6 +171,8 @@ fn merged_grid(
         588
     } else if config.contract.frontend.image_layout == Some(ImageLayoutKind::Radio) {
         768
+    } else if config.contract.frontend.image_layout == Some(ImageLayoutKind::RowNewline) {
+        pixel_row_width(ImageLayoutKind::RowNewline, &config.contract.vision)?
     } else if config.contract.frontend.image_layout == Some(ImageLayoutKind::Glm) {
         1176
     } else {
@@ -430,29 +449,41 @@ fn spatial_merge(
         .ok_or("missing scheduled image")?;
     let h = usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid vision height")?;
     let w = usize::try_from(geometry.grid_thw[2]).map_err(|_| "invalid vision width")?;
-    let max_side = if config.contract.frontend.image_layout == Some(ImageLayoutKind::Radio) {
-        13312
-    } else {
-        512
+    let max_side = match config.contract.frontend.image_layout {
+        Some(ImageLayoutKind::Radio) => 13312,
+        // Wide aspect ratios (up to 200:1) can exceed 512 patches on one axis while still
+        // fitting the prepared vision graph's total patch capacity (`h * w <= max_patches`).
+        Some(ImageLayoutKind::RowNewline) => *config
+            .contract
+            .vision
+            .patch_capacities
+            .last()
+            .ok_or("missing vision patch capacities")?,
+        _ => 512,
     };
+    let merge = usize::try_from(square_merge_side(config.contract.vision.patches_per_feature)?)
+        .map_err(|_| "invalid spatial merge size")?;
+    let patches_per_feature = merge
+        .checked_mul(merge)
+        .ok_or("invalid spatial merge size")?;
     if h == 0
         || w == 0
         || h > max_side
         || w > max_side
-        || h % 2 != 0
-        || w % 2 != 0
+        || h % merge != 0
+        || w % merge != 0
         || geometry.grid_thw[0] != 1
         || h.checked_mul(w) != Some(geometry.patches)
-        || geometry.tokens != geometry.patches / 4
+        || geometry.tokens != geometry.patches / patches_per_feature
     {
         return Err("invalid spatial merge vision grid".into());
     }
     let mut staging = merged_grid(config, handle, images, image, destination_feature_offset)?;
     let mut indices = Vec::with_capacity(geometry.patches);
-    for y in (0..h).step_by(2) {
-        for x in (0..w).step_by(2) {
-            for dy in 0..2 {
-                for dx in 0..2 {
+    for y in (0..h).step_by(merge) {
+        for x in (0..w).step_by(merge) {
+            for dy in 0..merge {
+                for dx in 0..merge {
                     indices.push(((y + dy) * w + x + dx) as i32);
                 }
             }
@@ -749,7 +780,7 @@ mod tests {
     use crate::frontend::images::{
         AreaBudgetImageSettings, DeepseekRowMajorImageSettings, ImageGeometry, ImageLimits,
         ImageProcessor, ImageSettings, MaxSidePatchMergeImageSettings, MimoImageSettings,
-        PatchMergeImageSettings, QwenImageSettings,
+        PatchMergeImageSettings, QwenImageSettings, RowNewlineImageSettings,
     };
 
     fn bracketed_config(patches_per_feature: usize, patch_features: usize) -> ModelConfig {
@@ -996,6 +1027,24 @@ mod tests {
                 ImageLayoutKind::RowBroken,
                 4,
                 588,
+            ),
+            (
+                ImageSettings::RowNewline(RowNewlineImageSettings {
+                    min_pixels: 4096,
+                    max_pixels: 4_194_304,
+                    patch_size: 16,
+                    merge_size: 2,
+                    position_side: 128,
+                    image_token_id: 120120,
+                    newline_token_id: 120121,
+                }),
+                ImageLimits {
+                    patches_per_feature: 4,
+                    ..ImageLimits::default()
+                },
+                ImageLayoutKind::RowNewline,
+                4,
+                768,
             ),
         ];
         for (settings, limits, layout, patches_per_feature, patch_features) in cases {
@@ -1317,5 +1366,121 @@ mod tests {
                 bad.geometry[0]
             );
         }
+    }
+
+    #[test]
+    fn row_newline_packing_supports_wide_spatial_merge_and_rejects_invalid_shapes() {
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::RowNewline);
+        config.contract.vision = VisionCapabilities {
+            feature_slots: 1,
+            features_per_request: 1024,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![1024, 2048],
+            patch_features: 768,
+        };
+        let handle = RequestHandle {
+            slot: 0,
+            generation: 1,
+        };
+        let make_images = |grid_thw: [i64; 3], patches: usize, tokens: usize| ProcessedImages {
+            pixel_values: vec![0.25; patches * 768],
+            geometry: vec![ImageGeometry {
+                height: (grid_thw[1].max(0) as usize) * 16,
+                width: (grid_thw[2].max(0) as usize) * 16,
+                grid_thw,
+                patches,
+                tokens,
+            }],
+            position_ids: (0..patches).map(|i| [0, i as i64]).collect(),
+            interpolation_indices: vec![[0, 1, 2, 3]; patches],
+            interpolation_weights: vec![[0.25; 4]; patches],
+            cu_seqlens: vec![0, patches as i32],
+        };
+
+        // 2x600 grid exceeds the default 512-patch single-axis limit while fitting patch_capacities (1200 <= 2048).
+        let wide = make_images([1, 2, 600], 1200, 300);
+        let batch = prepare(&config, handle, &wide, 0, 16).unwrap();
+        let uploads = batch.uploads();
+        let bytes = |name: &str| -> &[u8] {
+            &uploads
+                .iter()
+                .find(|entry| entry.buffer == name)
+                .unwrap_or_else(|| panic!("missing upload {name}"))
+                .bytes
+        };
+        assert_eq!(bytes("vision_pixel_values").len(), 1200 * 768 * 4);
+        assert_eq!(bytes("vision_merge_indices").len(), 1200 * 4);
+        assert_eq!(bytes("vision_interpolation_indices").len(), 1200 * 4 * 8);
+        assert_eq!(bytes("vision_interpolation_weights").len(), 1200 * 4 * 4);
+        let num_patches = i32::from_le_bytes(bytes("vision_num_patches")[..4].try_into().unwrap());
+        let num_features =
+            i32::from_le_bytes(bytes("vision_num_features")[..4].try_into().unwrap());
+        let offset = i32::from_le_bytes(bytes("vision_feature_offset")[..4].try_into().unwrap());
+        assert_eq!((num_patches, num_features, offset), (1200, 300, 16));
+
+        for bad in [
+            make_images([0, 4, 4], 16, 4),
+            make_images([2, 4, 4], 32, 8),
+            make_images([1, 3, 4], 12, 3),
+            make_images([1, 4, 3], 12, 3),
+            make_images([1, 4, 4], 16, 5),
+        ] {
+            assert!(
+                prepare(&config, handle, &bad, 0, 0).is_err(),
+                "expected invalid row-newline vision extent to fail for {:?}",
+                bad.geometry[0]
+            );
+        }
+
+        // Zero vision.patch_features is rejected for RowNewline (no legacy fallback width).
+        let mut zero_width_vision = config.contract.vision.clone();
+        zero_width_vision.patch_features = 0;
+        assert!(pixel_row_width(ImageLayoutKind::RowNewline, &zero_width_vision).is_err());
+
+        // Parameterized non-default patch_features (588 = 3*14^2) and merge_size=4 (patches_per_feature=16).
+        let mut custom_cfg = config.clone();
+        custom_cfg.contract.vision.patch_features = 588;
+        custom_cfg.contract.vision.patches_per_feature = 16;
+        let custom = ProcessedImages {
+            pixel_values: vec![0.25; 32 * 588],
+            geometry: vec![ImageGeometry {
+                height: 56,
+                width: 112,
+                grid_thw: [1, 4, 8],
+                patches: 32,
+                tokens: 2,
+            }],
+            position_ids: (0..32).map(|i| [0, i as i64]).collect(),
+            interpolation_indices: vec![[0, 1, 2, 3]; 32],
+            interpolation_weights: vec![[0.25; 4]; 32],
+            cu_seqlens: vec![0, 32],
+        };
+        let custom_batch = prepare(&custom_cfg, handle, &custom, 0, 0).unwrap();
+        let custom_uploads = custom_batch.uploads();
+        let pixels = custom_uploads
+            .iter()
+            .find(|entry| entry.buffer == "vision_pixel_values")
+            .unwrap();
+        assert_eq!(pixels.bytes.len(), 32 * 588 * 4);
+        let merge_bytes = &custom_uploads
+            .iter()
+            .find(|entry| entry.buffer == "vision_merge_indices")
+            .unwrap()
+            .bytes;
+        let merge_indices: Vec<i32> = merge_bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            &merge_indices[..16],
+            &[0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27]
+        );
+        assert_eq!(
+            &merge_indices[16..],
+            &[4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31]
+        );
     }
 }

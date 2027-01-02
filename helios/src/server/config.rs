@@ -899,6 +899,8 @@ pub(crate) fn validate_loaded_image_processor(
         == Some(crate::model::contract::ImageLayoutKind::RowBroken);
     let sliced_canvas = model.contract.frontend.image_layout
         == Some(crate::model::contract::ImageLayoutKind::SlicedCanvas);
+    let row_newline = model.contract.frontend.image_layout
+        == Some(crate::model::contract::ImageLayoutKind::RowNewline);
     let image_tokens = model.contract.frontend.image_tokens.as_ref();
     let span = image_tokens.and_then(|layout| layout.span.as_ref());
     if bracketed {
@@ -935,6 +937,40 @@ pub(crate) fn validate_loaded_image_processor(
             );
         }
     }
+    if row_newline {
+        let Some((image_token_id, newline_token_id)) = processor.row_newline_tokens() else {
+            return Err("row-newline image layout requires a row-newline image processor".into());
+        };
+        if model.contract.frontend.position_dimensions != 3 {
+            return Err("row-newline image layout requires 3D position_dimensions".into());
+        }
+        if span.is_some() {
+            return Err(
+                "row-newline image layout does not support declared atomic image spans".into(),
+            );
+        }
+        if image_token_id as usize >= model.contract.input_vocabulary {
+            return Err(format!(
+                "row-newline image_token_id ({image_token_id}) exceeds input vocabulary ({})",
+                model.contract.input_vocabulary
+            )
+            .into());
+        }
+        if newline_token_id as usize >= model.contract.input_vocabulary {
+            return Err(format!(
+                "row-newline newline_token_id ({newline_token_id}) exceeds input vocabulary ({})",
+                model.contract.input_vocabulary
+            )
+            .into());
+        }
+        if let Some(tokens) = image_tokens
+            && image_token_id != tokens.feature_token
+        {
+            return Err("row-newline image_token_id differs from contract feature_token".into());
+        }
+    } else if processor.row_newline_tokens().is_some() {
+        return Err("row-newline image processor requires row-newline image layout".into());
+    }
     let vision = &model.contract.vision;
     let width = processor.patch_features();
     if bracketed {
@@ -950,6 +986,17 @@ pub(crate) fn validate_loaded_image_processor(
         if width != expected {
             return Err(format!(
                 "image layout patch width ({expected}) differs from image processor ({width})"
+            )
+            .into());
+        }
+    } else if row_newline {
+        if vision.patch_features == 0 {
+            return Err("row-newline image layout requires nonzero vision.patch_features".into());
+        }
+        if width != vision.patch_features {
+            return Err(format!(
+                "row-newline image layout patch width ({}) differs from image processor ({width})",
+                vision.patch_features
             )
             .into());
         }
@@ -3242,5 +3289,139 @@ mod tests {
         assert!(
             validate_loaded_image_processor(&bad_width_model, &mut proc, Some(&frontend)).is_err()
         );
+    }
+
+    #[test]
+    fn validate_loaded_image_processor_checks_row_newline_layout_and_feature_token() {
+        use crate::frontend::images::{
+            ImageLimits, ImageSettings, RowNewlineImageSettings,
+        };
+        use crate::model::contract::{
+            ImageLayoutKind, ImagePreparationKind, ImageTokenLayout,
+        };
+        let settings = ImageSettings::RowNewline(RowNewlineImageSettings {
+            min_pixels: 4096,
+            max_pixels: 4_194_304,
+            patch_size: 16,
+            merge_size: 2,
+            position_side: 128,
+            image_token_id: 120120,
+            newline_token_id: 120121,
+        });
+        let limits = ImageLimits {
+            max_patches_per_image: 16384,
+            max_total_patches: 16384,
+            patches_per_feature: 4,
+            ..Default::default()
+        };
+        let mut proc = ImageProcessor::load(settings, limits).unwrap();
+        let mut model =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        model.contract.vocabulary = 131_072;
+        model.contract.input_vocabulary = 131_072;
+        model.contract.frontend.image_preparation = Some(ImagePreparationKind::RowNewline);
+        model.contract.frontend.image_layout = Some(ImageLayoutKind::RowNewline);
+        model.contract.frontend.position_dimensions = 3;
+        model.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: 120120,
+            span: None,
+            video_feature_token: None,
+        });
+        model.contract.vision.feature_slots = 4;
+        model.contract.vision.features_per_request = 4096;
+        model.contract.vision.max_images = 8;
+        model.contract.vision.patches_per_feature = 4;
+        model.contract.vision.patch_capacities = vec![16384];
+        model.contract.vision.patch_features = 768;
+
+        validate_loaded_image_processor(&model, &mut proc, None).unwrap();
+
+        let mut bad_dims_model = model.clone();
+        bad_dims_model.contract.frontend.position_dimensions = 0;
+        assert!(validate_loaded_image_processor(&bad_dims_model, &mut proc, None).is_err());
+
+        let mut bad_span_model = model.clone();
+        bad_span_model
+            .contract
+            .frontend
+            .image_tokens
+            .as_mut()
+            .unwrap()
+            .span = Some(crate::model::contract::ImageSpan {
+            start_token: 120118,
+            end_token: 120119,
+            max_tokens: 128,
+            interior_tokens: vec![120121],
+            unscoped_tokens: vec![],
+        });
+        assert!(validate_loaded_image_processor(&bad_span_model, &mut proc, None).is_err());
+
+        let mut bad_vocab_model = model.clone();
+        bad_vocab_model.contract.input_vocabulary = 120121;
+        let err = validate_loaded_image_processor(&bad_vocab_model, &mut proc, None).unwrap_err();
+        assert!(err.to_string().contains("newline_token_id"));
+
+        let mut bad_img_vocab_model = model.clone();
+        bad_img_vocab_model.contract.frontend.image_tokens = None;
+        bad_img_vocab_model.contract.input_vocabulary = 120120;
+        let err = validate_loaded_image_processor(&bad_img_vocab_model, &mut proc, None).unwrap_err();
+        assert!(err.to_string().contains("image_token_id"));
+
+        let mut bad_token_model = model.clone();
+        bad_token_model
+            .contract
+            .frontend
+            .image_tokens
+            .as_mut()
+            .unwrap()
+            .feature_token = 999999;
+        let err = validate_loaded_image_processor(&bad_token_model, &mut proc, None).unwrap_err();
+        assert!(err.to_string().contains("feature_token"));
+
+        let mut bad_pooling_model = model.clone();
+        bad_pooling_model.contract.vision.patches_per_feature = 9;
+        assert!(validate_loaded_image_processor(&bad_pooling_model, &mut proc, None).is_err());
+
+        let mut bad_width_model = model.clone();
+        bad_width_model.contract.vision.patch_features = 588;
+        assert!(validate_loaded_image_processor(&bad_width_model, &mut proc, None).is_err());
+
+        // Zero vision.patch_features is rejected for RowNewline even at patch_size=16.
+        let mut zero_width_model = model.clone();
+        zero_width_model.contract.vision.patch_features = 0;
+        let err =
+            validate_loaded_image_processor(&zero_width_model, &mut proc, None).unwrap_err();
+        assert!(err.to_string().contains("nonzero vision.patch_features"), "{err}");
+
+        // RowNewline processor on an incompatible layout (even with patch_features == 0) is rejected at startup.
+        for bad_layout in [Some(ImageLayoutKind::Qwen), None] {
+            let mut mismatch_layout = model.clone();
+            mismatch_layout.contract.frontend.image_layout = bad_layout;
+            mismatch_layout.contract.vision.patch_features = 0;
+            let err =
+                validate_loaded_image_processor(&mismatch_layout, &mut proc, None).unwrap_err();
+            assert!(err.to_string().contains("row-newline image layout"), "{err}");
+        }
+
+        // Non-16 patch_size (14 -> 588) requires matching nonzero vision.patch_features.
+        let mut custom_proc = ImageProcessor::load(
+            ImageSettings::RowNewline(RowNewlineImageSettings {
+                min_pixels: 4096,
+                max_pixels: 4_194_304,
+                patch_size: 14,
+                merge_size: 2,
+                position_side: 128,
+                image_token_id: 120120,
+                newline_token_id: 120121,
+            }),
+            limits,
+        )
+        .unwrap();
+        let mut custom_zero_width = model.clone();
+        custom_zero_width.contract.vision.patch_features = 0;
+        assert!(validate_loaded_image_processor(&custom_zero_width, &mut custom_proc, None).is_err());
+        let mut custom_matching = model;
+        custom_matching.contract.vision.patch_features = 588;
+        validate_loaded_image_processor(&custom_matching, &mut custom_proc, None).unwrap();
     }
 }
